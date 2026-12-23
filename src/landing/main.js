@@ -1,0 +1,602 @@
+import * as THREE from 'three';
+import './styles.css';
+import { LandingWorld } from './World.js';
+import { BoeingAircraft } from './BoeingAircraft.js';
+import { BoeingPhysics } from './BoeingPhysics.js';
+import { CameraRig } from './CameraRig.js';
+import { LandingAudio } from './LandingAudio.js';
+import { LandingHUD } from './LandingHUD.js';
+import { MultiplayerNet, buildInviteUrl } from './MultiplayerNet.js';
+import { SpotterController } from './SpotterController.js';
+import { SpotterAvatar } from './SpotterAvatar.js';
+import { MultiplayerUI } from './MultiplayerUI.js';
+
+const app = document.getElementById('app');
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.04;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.domElement.id = 'landing-canvas';
+app.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.5, 16000);
+
+const world = new LandingWorld(scene);
+world.buildEnvironmentMap(renderer);
+
+const aircraft = new BoeingAircraft(scene);
+const physics = new BoeingPhysics();
+const cameraRig = new CameraRig(camera, renderer.domElement);
+const spotter = new SpotterController(camera, renderer.domElement);
+const spotterAvatar = new SpotterAvatar(scene);
+const audio = new LandingAudio();
+const net = new MultiplayerNet();
+
+// Multiplayer state
+let localRole = 'pilot'; // 'pilot' | 'spotter'
+let localBest = null; // { grade, sinkFpm }
+let peerBest = null;
+let planeSendAccum = 0;
+let spotterSendAccum = 0;
+
+// Smoothly interpolated remote aircraft state (used when localRole === 'spotter')
+const remotePlane = {
+  position: new THREE.Vector3(0, 112.7, 1850),
+  targetPos: new THREE.Vector3(0, 112.7, 1850),
+  velocity: new THREE.Vector3(0, -3.82, -72.9),
+  quaternion: new THREE.Quaternion(),
+  targetQuat: new THREE.Quaternion(),
+  engineN1: 46,
+  reverseRatio: 0,
+  flapAngleDeg: 30,
+  spoilersDeployed: 0,
+  rollInput: 0,
+  pitchInput: 0,
+  yawInput: 0,
+  gearExtension: 1,
+  noseSteerRad: 0,
+  noseCompression: 0,
+  leftMainCompression: 0,
+  rightMainCompression: 0,
+  onGround: false,
+  groundSpeedMps: 73,
+  wingFlex: 0.032,
+  hud: physics.getHudSnapshot(),
+  lastRecvTime: 0
+};
+
+function isBetterLanding(a, b) {
+  if (!a || a.grade === 'CRASH' || a.grade === 'OFF RUNWAY') return false;
+  if (!b) return true;
+  return a.sinkFpm < b.sinkFpm;
+}
+
+function syncScoreboardUI() {
+  const peerRole = localRole === 'pilot' ? 'spotter' : 'pilot';
+  mpUI.updateScoreboard({
+    localName: net.localName || mpUI.callsign,
+    localRole,
+    localBest,
+    peerName: net.peerName,
+    peerRole,
+    peerBest,
+    connected: net.connected
+  });
+  hud.setRoomButtonState(net.connected, net.inRoom);
+}
+
+function applyRole(role) {
+  localRole = role;
+  hud.setControlMode(role);
+  mpUI.setSpotterMode(role === 'spotter');
+  hud.hideOverlays();
+
+  if (role === 'spotter') {
+    spotter.enable();
+    spotterAvatar.setVisible(false);
+    // Sync initial remote plane position immediately
+    remotePlane.position.copy(physics.position);
+    remotePlane.targetPos.copy(physics.position);
+    remotePlane.quaternion.copy(physics.quaternion);
+    remotePlane.targetQuat.copy(physics.quaternion);
+    remotePlane.hud = physics.getHudSnapshot();
+  } else {
+    spotter.disable();
+    cameraRig.resetOrbit();
+    spotterAvatar.setVisible(net.connected);
+    spotterAvatar.setName(net.peerName || 'SPOTTER');
+    physics.resetToApproach();
+    aircraft.clearSmoke();
+    audio.resetCallouts();
+  }
+  syncScoreboardUI();
+}
+
+function resetApproach(broadcast = true) {
+  if (localRole !== 'pilot') return;
+  physics.resetToApproach();
+  aircraft.clearSmoke();
+  cameraRig.resetOrbit();
+  audio.resetCallouts();
+  hud.hideOverlays();
+  if (broadcast && net.connected) {
+    net.send('reset', {});
+  }
+}
+
+function swapRoles(broadcast = true) {
+  if (!net.connected) return;
+  const nextRole = localRole === 'pilot' ? 'spotter' : 'pilot';
+  applyRole(nextRole);
+  if (broadcast) {
+    net.send('swap_roles', { newPilot: nextRole === 'spotter' ? 'you' : 'me' });
+  }
+}
+
+const hud = new LandingHUD(app, {
+  onReset: () => resetApproach(true),
+  onCycleCamera: () => {
+    if (localRole === 'pilot') {
+      hud.setCameraLabel(cameraRig.cycleMode());
+    }
+  },
+  onToggleMute: () => {
+    audio.unlock();
+    hud.setMuteLabel(audio.toggleMute());
+  },
+  onCycleWind: () => {
+    if (localRole !== 'pilot') return;
+    const preset = physics.cycleWind();
+    hud.setWindLabel(preset);
+    if (net.connected) net.send('wind', { index: physics.windIndex });
+  },
+  onToggleRoom: () => {
+    mpUI.toggleModal();
+  },
+  onSwapRoles: () => swapRoles(true)
+});
+hud.setWindLabel(physics.windPreset);
+
+const mpUI = new MultiplayerUI(app, {
+  onCreateRoom: (name) => {
+    const info = net.createRoom(name);
+    localBest = null;
+    peerBest = null;
+    applyRole('pilot');
+    mpUI.setRoomState({
+      inRoom: true,
+      code: info.code,
+      inviteUrl: info.inviteUrl,
+      statusText: `Waiting for friend in ${info.code}...`,
+      statusState: 'waiting',
+      connected: false
+    });
+    syncScoreboardUI();
+  },
+  onJoinRoom: (code, name) => {
+    const ok = net.joinRoom(code, name);
+    if (!ok) return;
+    localBest = null;
+    peerBest = null;
+    applyRole('spotter');
+    const clean = net.roomCode;
+    mpUI.setRoomState({
+      inRoom: true,
+      code: clean,
+      inviteUrl: buildInviteUrl(clean),
+      statusText: `Joining room ${clean}...`,
+      statusState: 'waiting',
+      connected: false
+    });
+    syncScoreboardUI();
+  },
+  onSwapRoles: () => swapRoles(true),
+  onLeaveRoom: () => {
+    net.leave();
+    localBest = null;
+    peerBest = null;
+    applyRole('pilot');
+    spotterAvatar.setVisible(false);
+    mpUI.setRoomState({ inRoom: false, connected: false, statusText: 'Solo mode', statusState: 'idle' });
+    syncScoreboardUI();
+  },
+  onVantage: (idx) => {
+    if (localRole === 'spotter') {
+      spotter.teleportToVantage(idx);
+      spotter.setAutoTrack(true);
+    }
+  },
+  onToggleTrack: () => {
+    if (localRole === 'spotter') {
+      spotter.toggleAutoTrack();
+    }
+  },
+  onReaction: (rx) => {
+    mpUI.showReaction(net.localName || 'You', rx.label);
+    net.send('reaction', { from: net.localName || 'Spotter', label: rx.label });
+  }
+});
+
+spotter.onTrackChange = (active) => {
+  mpUI.setTrackActive(active);
+};
+
+// Networking callbacks
+net.onStatus = (text, state) => {
+  if (!net.inRoom) return;
+  mpUI.setRoomState({
+    inRoom: net.inRoom,
+    code: net.roomCode,
+    inviteUrl: buildInviteUrl(net.roomCode),
+    statusText: text,
+    statusState: state,
+    connected: net.connected
+  });
+};
+
+net.onPeerConnected = ({ name, isHost }) => {
+  mpUI.setRoomState({
+    inRoom: true,
+    code: net.roomCode,
+    inviteUrl: buildInviteUrl(net.roomCode),
+    statusText: `Connected: ${name}`,
+    statusState: 'connected',
+    connected: true
+  });
+  mpUI.showReaction('ROOM', `${name} joined!`);
+  if (isHost) {
+    // Host flies first; friend spawns on ground watching!
+    applyRole('pilot');
+    spotterAvatar.setVisible(true);
+    spotterAvatar.setName(name);
+    net.send('reset', {});
+  } else {
+    // Guest spawns as free-roam Ground Spotter watching the host's Boeing!
+    applyRole('spotter');
+    mpUI.hideModal();
+  }
+  syncScoreboardUI();
+};
+
+net.onPeerDisconnected = () => {
+  spotterAvatar.setVisible(false);
+  mpUI.showReaction('ROOM', 'Friend disconnected');
+  if (localRole === 'spotter') {
+    applyRole('pilot');
+  }
+  syncScoreboardUI();
+};
+
+net.onMessage = (type, p) => {
+  if (type === 'plane' && localRole === 'spotter') {
+    remotePlane.targetPos.set(p.px, p.py, p.pz);
+    remotePlane.velocity.set(p.vx, p.vy, p.vz);
+    remotePlane.targetQuat.set(p.qx, p.qy, p.qz, p.qw);
+    remotePlane.engineN1 = p.n1;
+    remotePlane.reverseRatio = p.rev;
+    remotePlane.flapAngleDeg = p.flp;
+    remotePlane.spoilersDeployed = p.spl;
+    remotePlane.rollInput = p.ri;
+    remotePlane.pitchInput = p.pi;
+    remotePlane.yawInput = p.yi;
+    remotePlane.gearExtension = p.gr;
+    remotePlane.noseSteerRad = p.ns;
+    remotePlane.noseCompression = p.nc;
+    remotePlane.leftMainCompression = p.lc;
+    remotePlane.rightMainCompression = p.rc;
+    remotePlane.onGround = Boolean(p.og);
+    remotePlane.groundSpeedMps = p.gs;
+    remotePlane.wingFlex = p.wf;
+    if (p.hud) remotePlane.hud = p.hud;
+    // Snap immediately on very first packet
+    if (remotePlane.lastRecvTime === 0) {
+      remotePlane.position.copy(remotePlane.targetPos);
+      remotePlane.quaternion.copy(remotePlane.targetQuat);
+    }
+    remotePlane.lastRecvTime = performance.now();
+  } else if (type === 'spotter' && localRole === 'pilot') {
+    spotterAvatar.setVisible(true);
+    spotterAvatar.setName(net.peerName || 'SPOTTER');
+    spotterAvatar.setPose(p);
+  } else if (type === 'smoke' && localRole === 'spotter') {
+    aircraft.spawnTireSmoke(new THREE.Vector3(p.x, p.y, p.z), p.c || 6);
+  } else if (type === 'touchdown' && localRole === 'spotter') {
+    hud.showTouchdownToast(p);
+    remotePlane.hud.touchdownRecord = p;
+    const dist = spotter.position.distanceTo(remotePlane.position);
+    audio.playTouchdownChirp(p.sinkFpm, false, dist);
+    if (isBetterLanding(p, peerBest)) {
+      peerBest = { grade: p.grade, sinkFpm: p.sinkFpm };
+      syncScoreboardUI();
+    }
+  } else if (type === 'nose_touchdown' && localRole === 'spotter') {
+    const dist = spotter.position.distanceTo(remotePlane.position);
+    audio.playTouchdownChirp(p.sinkFpm, true, dist);
+  } else if (type === 'rollout_complete' && localRole === 'spotter') {
+    remotePlane.hud.rolloutComplete = true;
+    remotePlane.hud.touchdownRecord = p;
+  } else if (type === 'reset' && localRole === 'spotter') {
+    aircraft.clearSmoke();
+    hud.hideOverlays();
+    remotePlane.lastRecvTime = 0;
+  } else if (type === 'swap_roles') {
+    applyRole(p.newPilot === 'you' ? 'pilot' : 'spotter');
+    mpUI.showReaction('SWAP', localRole === 'pilot' ? 'Your turn to fly!' : 'Watching friend land!');
+  } else if (type === 'reaction') {
+    mpUI.showReaction(p.from || net.peerName || 'Friend', p.label);
+  } else if (type === 'score' && p) {
+    peerBest = p;
+    syncScoreboardUI();
+  }
+};
+
+// Local pilot physics callbacks
+physics.onTireSmoke = (pos, count) => {
+  aircraft.spawnTireSmoke(pos, count);
+  if (localRole === 'pilot' && net.connected) {
+    net.send('smoke', { x: pos.x, y: pos.y, z: pos.z, c: count });
+  }
+};
+
+physics.onTouchdown = (record) => {
+  if (localRole !== 'pilot') return;
+  hud.showTouchdownToast(record);
+  audio.playTouchdownChirp(record.sinkFpm, false, 0);
+  if (isBetterLanding(record, localBest)) {
+    localBest = { grade: record.grade, sinkFpm: record.sinkFpm };
+    syncScoreboardUI();
+    if (net.connected) net.send('score', localBest);
+  }
+  if (net.connected) {
+    net.send('touchdown', record);
+  }
+};
+
+physics.onNoseTouchdown = (sinkFpm) => {
+  if (localRole !== 'pilot') return;
+  audio.playTouchdownChirp(sinkFpm, true, 0);
+  if (net.connected) net.send('nose_touchdown', { sinkFpm });
+};
+
+let sentRolloutComplete = false;
+
+// Keyboard controls
+const keys = new Set();
+window.addEventListener('pointerdown', () => audio.unlock(), { once: true });
+
+window.addEventListener('keydown', (e) => {
+  // Don't hijack typing inside room modal inputs
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+
+  audio.unlock();
+  const code = e.code;
+
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+    e.preventDefault();
+  }
+
+  if (!e.repeat) {
+    if (localRole === 'pilot') {
+      if (code === 'KeyF') physics.cycleFlaps();
+      else if (code === 'KeyG') physics.toggleGear();
+      else if (code === 'KeyX') physics.toggleReverse();
+      else if (code === 'KeyU') {
+        const preset = physics.cycleWind();
+        hud.setWindLabel(preset);
+      } else if (code === 'KeyC') hud.setCameraLabel(cameraRig.cycleMode());
+      else if (code === 'KeyR') resetApproach(true);
+    } else {
+      if (code === 'KeyT') spotter.toggleAutoTrack();
+      else if (code === 'Digit1') {
+        spotter.teleportToVantage(0);
+        spotter.setAutoTrack(true);
+      } else if (code === 'Digit2') {
+        spotter.teleportToVantage(1);
+        spotter.setAutoTrack(true);
+      } else if (code === 'Digit3') {
+        spotter.teleportToVantage(2);
+        spotter.setAutoTrack(true);
+      } else if (code === 'Digit4') {
+        spotter.teleportToVantage(3);
+        spotter.setAutoTrack(true);
+      }
+    }
+
+    if (code === 'KeyM') hud.setMuteLabel(audio.toggleMute());
+  }
+
+  keys.add(code);
+});
+
+window.addEventListener('keyup', (e) => {
+  keys.delete(e.code);
+});
+
+window.addEventListener('blur', () => {
+  keys.clear();
+});
+
+function syncCanvasSize() {
+  const w = Math.max(1, Math.floor(app.clientWidth || window.innerWidth));
+  const h = Math.max(1, Math.floor(app.clientHeight || window.innerHeight));
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h, false);
+}
+const resizeObserver = new ResizeObserver(syncCanvasSize);
+resizeObserver.observe(app);
+window.addEventListener('resize', syncCanvasSize);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) syncCanvasSize();
+});
+
+// Auto-join if opened from a friend's invite link (?room=XXXXXX)
+const initialParams = new URLSearchParams(window.location.search);
+const urlRoom = initialParams.get('room');
+if (urlRoom) {
+  const defaultSpotter = 'Spotter';
+  mpUI.setCallsign(defaultSpotter);
+  mpUI.showModal();
+  applyRole('spotter');
+  net.joinRoom(urlRoom, defaultSpotter);
+  mpUI.setRoomState({
+    inRoom: true,
+    code: urlRoom.toUpperCase(),
+    inviteUrl: buildInviteUrl(urlRoom),
+    statusText: `Joining room ${urlRoom.toUpperCase()}...`,
+    statusState: 'waiting',
+    connected: false
+  });
+  syncScoreboardUI();
+}
+
+let lastTime = performance.now();
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+
+  if (localRole === 'pilot') {
+    const pitch =
+      (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) -
+      (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0);
+    const roll =
+      (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+      (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+    const yaw = (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
+    const throttleDelta =
+      (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 1 : 0) -
+      (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0);
+    const trimDelta = (keys.has('BracketRight') ? 1 : 0) - (keys.has('BracketLeft') ? 1 : 0);
+    const brakes = keys.has('Space') || keys.has('KeyB');
+
+    physics.step(dt, { pitch, roll, yaw, throttleDelta, trimDelta, brakes });
+    aircraft.syncFromPhysics(physics, dt);
+    world.update(dt, physics.position);
+    const papi = world.updatePapi(physics.position);
+    cameraRig.update(physics, dt);
+    spotterAvatar.update(dt);
+
+    const snap = physics.getHudSnapshot();
+    hud.update(snap, papi.status, dt, { isSpotter: false, mpConnected: net.connected });
+    audio.update(snap, dt, 0);
+
+    // Notify friend once rollout completes
+    if (snap.rolloutComplete && !sentRolloutComplete) {
+      sentRolloutComplete = true;
+      if (net.connected && snap.touchdownRecord) {
+        net.send('rollout_complete', snap.touchdownRecord);
+      }
+    } else if (!snap.rolloutComplete) {
+      sentRolloutComplete = false;
+    }
+
+    // Stream compact aircraft telemetry to friend at 25 Hz
+    if (net.connected) {
+      planeSendAccum += dt;
+      if (planeSendAccum >= 0.04) {
+        planeSendAccum = 0;
+        net.send('plane', {
+          px: Number(physics.position.x.toFixed(2)),
+          py: Number(physics.position.y.toFixed(2)),
+          pz: Number(physics.position.z.toFixed(2)),
+          vx: Number(physics.velocity.x.toFixed(2)),
+          vy: Number(physics.velocity.y.toFixed(2)),
+          vz: Number(physics.velocity.z.toFixed(2)),
+          qx: Number(physics.quaternion.x.toFixed(4)),
+          qy: Number(physics.quaternion.y.toFixed(4)),
+          qz: Number(physics.quaternion.z.toFixed(4)),
+          qw: Number(physics.quaternion.w.toFixed(4)),
+          n1: Number(physics.engineN1.toFixed(1)),
+          rev: Number(physics.reverseRatio.toFixed(2)),
+          flp: Number(physics.flapAngleDeg.toFixed(1)),
+          spl: Number(physics.spoilersDeployed.toFixed(2)),
+          ri: Number(physics.rollInput.toFixed(2)),
+          pi: Number(physics.pitchInput.toFixed(2)),
+          yi: Number(physics.yawInput.toFixed(2)),
+          gr: Number(physics.gearExtension.toFixed(2)),
+          ns: Number(physics.noseSteerRad.toFixed(2)),
+          nc: Number(physics.noseCompression.toFixed(3)),
+          lc: Number(physics.leftMainCompression.toFixed(3)),
+          rc: Number(physics.rightMainCompression.toFixed(3)),
+          og: physics.onGround ? 1 : 0,
+          gs: Number(physics.groundSpeedMps.toFixed(1)),
+          wf: Number(physics.wingFlex.toFixed(3)),
+          hud: {
+            iasKts: snap.iasKts,
+            gsKts: snap.gsKts,
+            altAglFt: snap.altAglFt,
+            vsFpm: snap.vsFpm,
+            hdgDeg: snap.hdgDeg,
+            thrPct: snap.thrPct,
+            engineN1: snap.engineN1,
+            flapsDeg: snap.flapsDeg,
+            gearDown: snap.gearDown,
+            gearExtension: snap.gearExtension,
+            spoilersDeployed: snap.spoilersDeployed,
+            spoilersArmed: snap.spoilersArmed,
+            brakesOn: snap.brakesOn,
+            reverseActive: snap.reverseActive,
+            onGround: snap.onGround,
+            onRunway: snap.onRunway,
+            stallWarning: snap.stallWarning,
+            sinkRateWarning: snap.sinkRateWarning,
+            gearWarning: snap.gearWarning,
+            rolloutComplete: snap.rolloutComplete,
+            crashed: snap.crashed,
+            touchdownRecord: snap.touchdownRecord
+          }
+        });
+      }
+    }
+  } else {
+    // Ground Spotter mode: smoothly interpolate incoming Boeing 737-800 pose
+    const lerpRate = 1 - Math.exp(-14 * dt);
+    if (remotePlane.lastRecvTime > 0) {
+      remotePlane.targetPos.addScaledVector(remotePlane.velocity, dt);
+    }
+    remotePlane.position.lerp(remotePlane.targetPos, lerpRate);
+    remotePlane.quaternion.slerp(remotePlane.targetQuat, lerpRate);
+
+    aircraft.syncFromPhysics(remotePlane, dt);
+    world.update(dt, remotePlane.position);
+    const papi = world.updatePapi(remotePlane.position);
+
+    spotter.update(dt, keys, remotePlane.position);
+    const distM = spotter.position.distanceTo(remotePlane.position);
+
+    hud.update(remotePlane.hud, papi.status, dt, { isSpotter: true, mpConnected: net.connected });
+    audio.update(remotePlane.hud, dt, distM);
+
+    // Broadcast spotter ground pose at 15 Hz so the Pilot can see us standing by the runway!
+    if (net.connected) {
+      spotterSendAccum += dt;
+      if (spotterSendAccum >= 0.066) {
+        spotterSendAccum = 0;
+        net.send('spotter', spotter.getPose());
+      }
+    }
+  }
+
+  mpUI.tick(dt);
+  renderer.render(scene, camera);
+}
+
+// Initial frame
+aircraft.syncFromPhysics(physics, 0.016);
+world.update(0.016, physics.position);
+world.updatePapi(physics.position);
+if (localRole === 'pilot') {
+  cameraRig.update(physics, 0.016);
+} else {
+  spotter.update(0.016, keys, physics.position);
+}
+renderer.render(scene, camera);
+
+requestAnimationFrame(animate);
