@@ -4,13 +4,14 @@
  * touchdown toast & landing scorecard (with Swap Roles in multiplayer).
  */
 export class LandingHUD {
-  constructor(parent, { onReset, onCycleCamera, onToggleMute, onCycleWind, onToggleRoom, onSwapRoles }) {
+  constructor(parent, { onReset, onCycleCamera, onToggleMute, onCycleWind, onToggleRoom, onSwapRoles, onOpenMenu }) {
     this.onReset = onReset;
     this.onCycleCamera = onCycleCamera;
     this.onToggleMute = onToggleMute;
     this.onCycleWind = onCycleWind;
     this.onToggleRoom = onToggleRoom;
     this.onSwapRoles = onSwapRoles;
+    this.onOpenMenu = onOpenMenu;
     this.toastTimer = 0;
 
     this.root = document.createElement('div');
@@ -45,6 +46,7 @@ export class LandingHUD {
             <button type="button" class="hud-btn" data-btn="cam">CHASE<span class="kbd">[C]</span></button>
             <button type="button" class="hud-btn" data-btn="mute">SFX<span class="kbd">[M]</span></button>
             <button type="button" class="hud-btn" data-btn="reset">RESET<span class="kbd">[R]</span></button>
+            <button type="button" class="hud-btn" data-btn="menu">MENU<span class="kbd">[ESC]</span></button>
           </div>
         </div>
       </div>
@@ -85,6 +87,7 @@ export class LandingHUD {
         <div class="scorecard-actions">
           <button type="button" class="scorecard-btn" data-s="retry">Fly Approach Again [R]</button>
           <button type="button" class="scorecard-btn scorecard-btn-alt" data-s="swap" hidden>Swap Roles &amp; Next Turn</button>
+          <button type="button" class="scorecard-btn scorecard-btn-ghost" data-s="menu">Main Menu</button>
         </div>
       </div>
     `;
@@ -101,6 +104,7 @@ export class LandingHUD {
     this.btnCam = this.root.querySelector('[data-btn="cam"]');
     this.btnMute = this.root.querySelector('[data-btn="mute"]');
     this.btnReset = this.root.querySelector('[data-btn="reset"]');
+    this.btnMenu = this.root.querySelector('[data-btn="menu"]');
 
     this.sEls = {};
     this.scoreBackdrop.querySelectorAll('[data-s]').forEach((el) => {
@@ -112,10 +116,20 @@ export class LandingHUD {
     this.btnCam.addEventListener('click', () => this.onCycleCamera());
     this.btnMute.addEventListener('click', () => this.onToggleMute());
     this.btnReset.addEventListener('click', () => this.onReset());
+    this.btnMenu.addEventListener('click', () => this.onOpenMenu());
     this.sEls.retry.addEventListener('click', () => this.onReset());
     this.sEls.swap.addEventListener('click', () => this.onSwapRoles());
+    this.sEls.menu.addEventListener('click', () => this.onOpenMenu(true));
 
     this.setControlMode('pilot');
+  }
+
+  setVisible(visible) {
+    this.root.classList.toggle('hidden', !visible);
+    if (!visible) {
+      this.hideOverlays();
+      this.warningEl.className = 'warning-banner';
+    }
   }
 
   setControlMode(mode) {

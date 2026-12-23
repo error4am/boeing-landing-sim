@@ -18,6 +18,13 @@ export const WIND_PRESETS = [
   { name: 'X-WIND', speedKts: 14, fromDeg: 265, gustKts: 4.5, turb: 0.35 }
 ];
 
+// All presets sit on the exact 3.0° glideslope to aiming point z = -300 (y = dist * tan(3°))
+export const APPROACH_PRESETS = [
+  { id: 'flare', label: 'Flare', sub: '0.4 NM', z: 520, y: 43.0 },
+  { id: 'short', label: 'Short', sub: '1.0 NM', z: 1850, y: 112.7 },
+  { id: 'long', label: 'Long', sub: '2.0 NM', z: 3400, y: 193.9 }
+];
+
 /**
  * 6-DoF Boeing 737-800 flight dynamics & 3-point spring-damper landing gear solver.
  *
@@ -65,6 +72,7 @@ export class BoeingPhysics {
 
     this.pitchTrim = 0.0; // offset around calibrated 3.0° approach trim
     this.windIndex = 1; // LIGHT default
+    this.approachPresetId = 'short';
     this.simTime = 0;
     this.windVec = new THREE.Vector3();
 
@@ -143,15 +151,31 @@ export class BoeingPhysics {
     return this.windPreset;
   }
 
+  setWindIndex(idx) {
+    this.windIndex = Math.max(0, Math.min(WIND_PRESETS.length - 1, idx));
+    return this.windPreset;
+  }
+
+  setApproachPreset(id) {
+    if (APPROACH_PRESETS.some((p) => p.id === id)) {
+      this.approachPresetId = id;
+    }
+    return this.approachPreset;
+  }
+
+  get approachPreset() {
+    return APPROACH_PRESETS.find((p) => p.id === this.approachPresetId) || APPROACH_PRESETS[1];
+  }
+
   adjustTrim(delta) {
     this.pitchTrim = Math.max(-1.0, Math.min(1.0, this.pitchTrim + delta));
     return this.pitchTrim;
   }
 
   resetToApproach() {
-    // 1850 m before RWY 36 threshold (2150 m from aiming point at z = -300)
-    // Exact 3.0° glideslope: 2150 * tan(3.0°) ≈ 112.7 m
-    this.position.set(0, 112.7, 1850);
+    const preset = this.approachPreset;
+    // Exact 3.0° glideslope to aiming point at z = -300
+    this.position.set(0, preset.y, preset.z);
     this.velocity.set(0, -3.82, -72.9);
 
     const euler = new THREE.Euler(2.5 * DEG, 0, 0, 'YXZ');

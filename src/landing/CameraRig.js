@@ -42,6 +42,41 @@ export class CameraRig {
     return this.modeName;
   }
 
+  setModeByName(name) {
+    const idx = CAMERA_MODES.indexOf(name);
+    if (idx !== -1) {
+      this.modeIndex = idx;
+      this._initialized = false;
+    }
+    return this.modeName;
+  }
+
+  /**
+   * Smooth cinematic showcase orbit around the Boeing 737-800 while on the Main Menu.
+   * Offsets the look target slightly left so the left-docked menu panel leaves the
+   * entire sculpted aircraft clearly framed on the right side of the viewport!
+   */
+  updateMenuOrbit(aircraftPos, dt) {
+    this.time += dt;
+    const angle = 2.45 + this.time * 0.14; // starts showing sleek front-3/4 cockpit & wing
+    const dist = 36;
+    const elev = 4.6 + Math.sin(this.time * 0.28) * 2.2;
+
+    const camX = aircraftPos.x + Math.sin(angle) * dist;
+    const camZ = aircraftPos.z + Math.cos(angle) * dist;
+    const camY = aircraftPos.y + elev;
+
+    this.camera.fov = 44;
+    this.camera.position.set(camX, camY, camZ);
+
+    // Subtle right-side framing offset so aircraft never hides behind the left menu card
+    const sideX = Math.cos(angle) * 6.5;
+    const sideZ = -Math.sin(angle) * 6.5;
+    this._desiredLook.set(aircraftPos.x - sideX, aircraftPos.y + 0.6, aircraftPos.z - sideZ);
+    this.camera.lookAt(this._desiredLook);
+    this.camera.updateProjectionMatrix();
+  }
+
   resetOrbit() {
     this.orbitYaw = 0.0;
     this.orbitPitch = 0.16;

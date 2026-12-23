@@ -539,7 +539,7 @@ body,
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.2s ease;
-  z-index: 40;
+  z-index: 45;
 }
 
 .mp-backdrop.visible {
@@ -944,6 +944,391 @@ body,
   color: #fef08a;
 }
 
+/* ── Main Menu & In-Game Pause Menu ── */
+.hud-root.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.scorecard-btn-ghost {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: none;
+  color: var(--text-muted);
+}
+
+.scorecard-btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.menu-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 28px 34px;
+  background: linear-gradient(95deg, rgba(6, 13, 24, 0.72) 0%, rgba(6, 13, 24, 0.28) 42%, rgba(6, 13, 24, 0.0) 72%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.28s ease;
+  z-index: 35;
+}
+
+.menu-screen.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.menu-panel {
+  width: min(370px, 92vw);
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  background: rgba(9, 17, 29, 0.78);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 18px;
+  padding: 24px 24px 22px;
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.52);
+}
+
+.menu-kicker {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: var(--accent-sky);
+  text-transform: uppercase;
+  margin-bottom: 6px;
+}
+
+.menu-title {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.04;
+  color: #f8fafc;
+}
+
+.menu-subtitle {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 4px 0 18px;
+}
+
+.menu-best {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 11px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+}
+
+.menu-best-val {
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mb-num {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-main);
+}
+
+.menu-best-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.menu-section {
+  margin-bottom: 13px;
+}
+
+.menu-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 5px;
+}
+
+.menu-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.menu-seg-4 {
+  grid-template-columns: repeat(4, 1fr);
+}
+
+.seg-btn {
+  appearance: none;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 9px;
+  padding: 7px 6px;
+  color: var(--text-main);
+  font-family: var(--font-ui);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.seg-btn strong {
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.seg-btn span {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.seg-btn:hover {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+.seg-btn.active {
+  background: rgba(14, 165, 233, 0.24);
+  border-color: rgba(56, 189, 248, 0.85);
+}
+
+.seg-btn.active strong {
+  color: #e0f2fe;
+}
+
+.menu-actions,
+.pause-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.menu-btn {
+  appearance: none;
+  width: 100%;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 10px;
+  padding: 12px 14px;
+  color: #f8fafc;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  cursor: pointer;
+  transition: background 0.14s ease, filter 0.14s ease, transform 0.08s ease;
+}
+
+.menu-btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.menu-btn:active {
+  transform: scale(0.985);
+}
+
+.menu-btn-play {
+  background: linear-gradient(135deg, #0ea5e9, #2563eb);
+  border-color: transparent;
+  font-size: 14px;
+  padding: 13px 16px;
+  box-shadow: 0 10px 26px rgba(14, 165, 233, 0.35);
+}
+
+.menu-btn-play:hover {
+  filter: brightness(1.08);
+}
+
+.menu-btn-mp {
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(74, 222, 128, 0.55);
+  color: #d1fae5;
+}
+
+.menu-btn-mp:hover {
+  background: rgba(16, 185, 129, 0.28);
+}
+
+.menu-btn-ghost {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--text-muted);
+}
+
+.menu-btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+}
+
+.btn-kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  opacity: 0.78;
+  margin-left: 6px;
+}
+
+/* Controls & Briefing Drawer beside Main Menu */
+.menu-controls-panel {
+  width: min(380px, 90vw);
+  background: rgba(9, 17, 29, 0.86);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 16px;
+  padding: 16px 18px 18px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+}
+
+.mc-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.mc-tabs {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.mc-tab {
+  appearance: none;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  padding: 5px 9px;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mc-tab.active {
+  background: rgba(14, 165, 233, 0.25);
+  border-color: rgba(56, 189, 248, 0.7);
+  color: #e0f2fe;
+}
+
+.mc-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.mc-grid > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.mc-grid kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--accent-sky);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+
+.mc-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mc-step {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.mc-step strong {
+  color: #f8fafc;
+  font-size: 12.5px;
+}
+
+.mc-step b {
+  color: var(--accent-sky);
+}
+
+/* Pause Menu */
+.pause-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(4, 10, 18, 0.48);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+  z-index: 35;
+}
+
+.pause-backdrop.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pause-card {
+  width: min(370px, 92vw);
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 16px;
+  padding: 22px 24px 20px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+}
+
+.pause-title {
+  margin: 0 0 16px;
+  font-size: 22px;
+  font-weight: 800;
+}
+
 @media (max-width: 1180px) {
   .mp-scoreboard {
     top: 178px;
@@ -951,6 +1336,22 @@ body,
 }
 
 @media (max-width: 900px) {
+  .menu-screen {
+    flex-direction: column;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(6, 13, 24, 0.35);
+    overflow-y: auto;
+  }
+
+  .menu-panel {
+    padding: 18px 18px 16px;
+  }
+
+  .menu-title {
+    font-size: 24px;
+  }
+
   .hud-top {
     flex-direction: column;
     align-items: stretch;

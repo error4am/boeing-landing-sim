@@ -300,18 +300,25 @@ function createFuselageMaps() {
       ctx.strokeRect(cx, cy - 18, 72, 36);
     }
 
-    // Crisp Boeing 737-800 title (oriented upright on BOTH sides)
+    // Crisp Boeing 737-800 title (oriented upright left-to-right on BOTH sides)
     ctx.save();
     ctx.translate(415, centerY - towardBelly * 58);
-    if (side < 0) {
+    if (side > 0) {
+      ctx.scale(-1, 1);
+      ctx.fillStyle = '#0b3d80';
+      ctx.font = 'bold 34px "Segoe UI", Arial, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('BOEING 737-800', -310, 0);
+    } else {
       ctx.scale(-1, 1);
       ctx.rotate(Math.PI);
+      ctx.fillStyle = '#0b3d80';
+      ctx.font = 'bold 34px "Segoe UI", Arial, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('BOEING 737-800', -310, 0);
     }
-    ctx.fillStyle = '#0b3d80';
-    ctx.font = 'bold 34px "Segoe UI", Arial, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('BOEING 737-800', side < 0 ? -310 : 0, 0);
     ctx.restore();
   }
 
@@ -530,14 +537,14 @@ export class BoeingAircraft {
     const fuselage = new THREE.Mesh(fuseGeo, bodyMat);
     this.root.add(fuselage);
 
-    // Sculpted recessed 6-pane Boeing cockpit windshield
+    // Sculpted recessed 6-pane Boeing cockpit windshield proud of lofted nose skin
     const paneDefs = [
-      { x: 0.34, y: 0.86, z: -15.48, ry: -0.22, rx: -0.52, w: 0.62, h: 0.44 },
-      { x: -0.34, y: 0.86, z: -15.48, ry: 0.22, rx: -0.52, w: 0.62, h: 0.44 },
-      { x: 0.88, y: 0.78, z: -15.05, ry: -0.82, rx: -0.36, w: 0.58, h: 0.42 },
-      { x: -0.88, y: 0.78, z: -15.05, ry: 0.82, rx: -0.36, w: 0.58, h: 0.42 },
-      { x: 1.24, y: 0.72, z: -14.45, ry: -1.24, rx: -0.22, w: 0.48, h: 0.4 },
-      { x: -1.24, y: 0.72, z: -14.45, ry: 1.24, rx: -0.22, w: 0.48, h: 0.4 }
+      { x: 0.36, y: 0.94, z: -15.66, ry: -0.22, rx: -0.52, w: 0.66, h: 0.46 },
+      { x: -0.36, y: 0.94, z: -15.66, ry: 0.22, rx: -0.52, w: 0.66, h: 0.46 },
+      { x: 0.96, y: 0.86, z: -15.18, ry: -0.82, rx: -0.36, w: 0.62, h: 0.44 },
+      { x: -0.96, y: 0.86, z: -15.18, ry: 0.82, rx: -0.36, w: 0.62, h: 0.44 },
+      { x: 1.38, y: 0.78, z: -14.52, ry: -1.24, rx: -0.22, w: 0.52, h: 0.42 },
+      { x: -1.38, y: 0.78, z: -14.52, ry: 1.24, rx: -0.22, w: 0.52, h: 0.42 }
     ];
     for (const p of paneDefs) {
       const m = new THREE.Mesh(new THREE.BoxGeometry(p.w, p.h, 0.1), this.materials.glass);
