@@ -58,8 +58,8 @@ export class GameMenu {
     this.mainEl.innerHTML = `
       <div class="menu-panel">
         <div class="menu-kicker">RWY 36 · FINAL APPROACH</div>
-        <h1 class="menu-title">BOEING 737-800</h1>
-        <div class="menu-subtitle">Landing Simulator</div>
+        <h1 class="menu-title">TEMPASS</h1>
+        <div class="menu-subtitle">Boeing 737-800 · Landing Simulator</div>
 
         <div class="menu-best" data-m="bestCard">
           <div>
@@ -139,7 +139,7 @@ export class GameMenu {
     this.pauseEl.className = 'pause-backdrop';
     this.pauseEl.innerHTML = `
       <div class="pause-card" role="dialog" aria-modal="true" aria-label="Pause menu">
-        <div class="menu-kicker">PAUSED</div>
+        <div class="menu-kicker">TEMPASS · PAUSED</div>
         <h2 class="pause-title">Flight Menu</h2>
 
         <div class="menu-section">

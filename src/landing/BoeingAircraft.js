@@ -370,25 +370,15 @@ function createFuselageMaps() {
       bCtx.strokeRect(cx, cy - 18, 72, 36);
     }
 
-    // Crisp Boeing 737-800 title (oriented upright left-to-right on BOTH sides)
+    // Crisp TEMPASS livery title (oriented upright left-to-right on BOTH sides)
     ctx.save();
-    ctx.translate(415, centerY - towardBelly * 58);
-    if (side > 0) {
-      ctx.scale(-1, 1);
-      ctx.fillStyle = '#0b3d80';
-      ctx.font = 'bold 34px "Segoe UI", Arial, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('BOEING 737-800', -310, 0);
-    } else {
-      ctx.scale(-1, 1);
-      ctx.rotate(Math.PI);
-      ctx.fillStyle = '#0b3d80';
-      ctx.font = 'bold 34px "Segoe UI", Arial, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('BOEING 737-800', -310, 0);
-    }
+    ctx.translate(590, centerY - towardBelly * 58);
+    ctx.scale(side > 0 ? -1 : 1, side > 0 ? 1 : -1);
+    ctx.fillStyle = '#0b3d80';
+    ctx.font = 'bold 38px "Segoe UI", Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TEMPASS', 0, 0);
     ctx.restore();
   }
 
