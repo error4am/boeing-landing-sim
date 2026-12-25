@@ -1,5 +1,6 @@
 import { APPROACH_PRESETS, WIND_PRESETS } from './BoeingPhysics.js';
 import { CAMERA_MODES } from './CameraRig.js';
+import { ENVIRONMENT_PRESETS } from './World.js';
 
 const STORAGE_KEY = 'b737_landing_best_v1';
 
@@ -46,6 +47,7 @@ export class GameMenu {
     this.cb = callbacks;
     this.selectedApproach = 'short';
     this.selectedWind = 1;
+    this.selectedEnv = 'golden';
     this.selectedCamera = 'CHASE';
     this.controlsOpen = false;
     this.controlsTab = 'pilot';
@@ -77,6 +79,15 @@ export class GameMenu {
         </div>
 
         <div class="menu-section">
+          <div class="menu-label">Time &amp; Weather</div>
+          <div class="menu-seg" data-seg="env">
+            ${ENVIRONMENT_PRESETS.map(
+              (ev) => `<button type="button" class="seg-btn${ev.id === 'golden' ? ' active' : ''}" data-val="${ev.id}"><strong>${ev.label}</strong><span>${ev.sub}</span></button>`
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="menu-section">
           <div class="menu-label">Wind Conditions</div>
           <div class="menu-seg" data-seg="wind">
             ${WIND_PRESETS.map(
@@ -92,6 +103,14 @@ export class GameMenu {
               (c) => `<button type="button" class="seg-btn${c === 'CHASE' ? ' active' : ''}" data-val="${c}"><strong>${c}</strong></button>`
             ).join('')}
           </div>
+        </div>
+
+        <div class="menu-seed-row">
+          <div>
+            <div class="menu-label">Terrain Seed</div>
+            <div class="menu-seed-val" data-m="seedVal">#4821</div>
+          </div>
+          <button type="button" class="menu-seed-btn" data-m="newTerrain">NEW TERRAIN</button>
         </div>
 
         <div class="menu-actions">
@@ -128,6 +147,15 @@ export class GameMenu {
           <div class="menu-seg" data-pseg="approach">
             ${APPROACH_PRESETS.map(
               (p) => `<button type="button" class="seg-btn${p.id === 'short' ? ' active' : ''}" data-val="${p.id}"><strong>${p.label}</strong><span>${p.sub}</span></button>`
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="menu-section">
+          <div class="menu-label">Time &amp; Weather</div>
+          <div class="menu-seg" data-pseg="env">
+            ${ENVIRONMENT_PRESETS.map(
+              (ev) => `<button type="button" class="seg-btn${ev.id === 'golden' ? ' active' : ''}" data-val="${ev.id}"><strong>${ev.label}</strong><span>${ev.sub}</span></button>`
             ).join('')}
           </div>
         </div>
@@ -176,10 +204,18 @@ export class GameMenu {
             this.selectedApproach = val;
             this._syncSegSelection('approach', val);
             this.cb.onSelectApproach(val);
+          } else if (kind === 'env') {
+            this.selectedEnv = val;
+            this._syncSegSelection('env', val);
+            if (this.cb.onSelectEnv) this.cb.onSelectEnv(val);
           } else if (kind === 'wind') {
             this.selectedWind = Number(val);
             this._syncSegSelection('wind', val);
             this.cb.onSelectWind(Number(val));
+          } else if (kind === 'env') {
+            this.selectedEnv = val;
+            this._syncSegSelection('env', val);
+            if (this.cb.onSelectEnv) this.cb.onSelectEnv(val);
           } else if (kind === 'camera') {
             this.selectedCamera = val;
             this._syncSegSelection('camera', val);
@@ -199,6 +235,10 @@ export class GameMenu {
             this.selectedApproach = val;
             this._syncSegSelection('approach', val);
             this.cb.onSelectApproach(val, true);
+          } else if (kind === 'env') {
+            this.selectedEnv = val;
+            this._syncSegSelection('env', val);
+            if (this.cb.onSelectEnv) this.cb.onSelectEnv(val);
           } else if (kind === 'wind') {
             this.selectedWind = Number(val);
             this._syncSegSelection('wind', val);
@@ -218,6 +258,9 @@ export class GameMenu {
       this.setControlsOpen(!this.controlsOpen);
     });
     this.mEls.closeControls.addEventListener('click', () => this.setControlsOpen(false));
+    this.mEls.newTerrain.addEventListener('click', () => {
+      if (this.cb.onRandomizeTerrain) this.cb.onRandomizeTerrain();
+    });
 
     // Controls tabs
     this.mainEl.querySelectorAll('.mc-tab').forEach((tab) => {
@@ -248,7 +291,7 @@ export class GameMenu {
     });
   }
 
-  syncSettings({ approachId, windIndex, cameraMode }) {
+  syncSettings({ approachId, windIndex, envId, cameraMode }) {
     if (approachId) {
       this.selectedApproach = approachId;
       this._syncSegSelection('approach', approachId);
@@ -256,6 +299,10 @@ export class GameMenu {
     if (typeof windIndex === 'number') {
       this.selectedWind = windIndex;
       this._syncSegSelection('wind', windIndex);
+    }
+    if (envId) {
+      this.selectedEnv = envId;
+      this._syncSegSelection('env', envId);
     }
     if (cameraMode) {
       this.selectedCamera = cameraMode;
@@ -310,6 +357,12 @@ export class GameMenu {
           <div class="mc-step"><strong>3. Touchdown &amp; Stop</strong><span>Spoilers deploy automatically. Hold <b>Space</b> for wheel brakes and press <b>X</b> for reverse thrust. Aim under <b>100 FPM</b> for <b>BUTTER</b>!</span></div>
         </div>
       `;
+    }
+  }
+
+  setTerrainSeed(seed) {
+    if (this.mEls.seedVal) {
+      this.mEls.seedVal.textContent = `#${seed}`;
     }
   }
 

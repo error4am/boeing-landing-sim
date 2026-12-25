@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import './styles.css';
-import { LandingWorld } from './World.js';
+import { LandingWorld, ENVIRONMENT_PRESETS, getTerrainSeed } from './World.js';
 import { BoeingAircraft } from './BoeingAircraft.js';
 import { BoeingPhysics } from './BoeingPhysics.js';
 import { CameraRig } from './CameraRig.js';
@@ -139,7 +139,7 @@ function resetApproach(broadcast = true) {
   audio.resetCallouts();
   hud.hideOverlays();
   if (broadcast && net.connected) {
-    net.send('reset', {});
+    net.send('reset', { seed: getTerrainSeed() });
   }
 }
 
@@ -151,6 +151,27 @@ function swapRoles(broadcast = true) {
   if (broadcast) {
     net.send('swap_roles', { newPilot: nextRole === 'spotter' ? 'you' : 'me' });
   }
+}
+
+let currentEnvId = 'golden';
+
+function applyEnvironment(envId, broadcast = true) {
+  currentEnvId = world.setEnvironment(envId, renderer);
+  aircraft.setEnvironmentMode(currentEnvId);
+  physics.setWetRunway(currentEnvId === 'rain');
+  audio.setRainActive(currentEnvId === 'rain');
+  hud.setEnvLabel(currentEnvId);
+  menu.syncSettings({ envId: currentEnvId });
+  if (broadcast && net.connected) {
+    net.send('env', { envId: currentEnvId });
+  }
+}
+
+function cycleEnvironment() {
+  const ids = ENVIRONMENT_PRESETS.map((e) => e.id);
+  const idx = ids.indexOf(currentEnvId);
+  const next = ids[(idx + 1) % ids.length];
+  applyEnvironment(next, true);
 }
 
 const hud = new LandingHUD(app, {
@@ -166,6 +187,7 @@ const hud = new LandingHUD(app, {
     audio.unlock();
     hud.setMuteLabel(audio.toggleMute());
   },
+  onCycleEnv: () => cycleEnvironment(),
   onCycleWind: () => {
     if (localRole !== 'pilot') return;
     const preset = physics.cycleWind();
@@ -210,9 +232,18 @@ const menu = new GameMenu(app, {
     const preset = physics.setWindIndex(idx);
     hud.setWindLabel(preset);
   },
+  onSelectEnv: (envId) => {
+    applyEnvironment(envId, true);
+  },
   onSelectCamera: (mode) => {
     cameraRig.setModeByName(mode);
     hud.setCameraLabel(mode);
+  },
+  onRandomizeTerrain: () => {
+    const nextSeed = 1000 + Math.floor(Math.random() * 8999);
+    world.rebuildTerrain(nextSeed);
+    menu.setTerrainSeed(nextSeed);
+    if (net.connected) net.send('reset', { seed: nextSeed });
   },
   onPlaySolo: () => {
     audio.unlock();
@@ -346,7 +377,7 @@ net.onPeerConnected = ({ name, isHost }) => {
     setAppState('playing');
     spotterAvatar.setVisible(true);
     spotterAvatar.setName(name);
-    net.send('reset', {});
+    net.send('reset', { seed: getTerrainSeed() });
   } else {
     applyRole('spotter');
     setAppState('playing');
@@ -411,7 +442,13 @@ net.onMessage = (type, p) => {
   } else if (type === 'rollout_complete' && localRole === 'spotter') {
     remotePlane.hud.rolloutComplete = true;
     remotePlane.hud.touchdownRecord = p;
+  } else if (type === 'env' && p?.envId) {
+    applyEnvironment(p.envId, false);
   } else if (type === 'reset' && localRole === 'spotter') {
+    if (p && typeof p.seed === 'number' && p.seed !== getTerrainSeed()) {
+      world.rebuildTerrain(p.seed);
+      menu.setTerrainSeed(p.seed);
+    }
     aircraft.clearSmoke();
     hud.hideOverlays();
     remotePlane.lastRecvTime = 0;
@@ -522,6 +559,7 @@ window.addEventListener('keydown', (e) => {
     }
 
     if (code === 'KeyM') hud.setMuteLabel(audio.toggleMute());
+    if (code === 'KeyL') cycleEnvironment();
   }
 
   keys.add(code);
@@ -576,7 +614,7 @@ function animate(now) {
   // Live cinematic orbiting showcase while on the Main Menu
   if (appState === 'menu') {
     aircraft.syncFromPhysics(physics, dt); // fans spin, strobes blink, smoke clears
-    world.update(dt, physics.position); // clouds drift, ALSF-2 rabbit runs!
+    world.update(dt, physics.position, camera.position); // clouds drift, rain falls, ALSF-2 rabbit runs!
     world.updatePapi(physics.position);
     cameraRig.updateMenuOrbit(physics.position, dt);
     mpUI.tick(dt);
@@ -616,7 +654,7 @@ function animate(now) {
     }
 
     aircraft.syncFromPhysics(physics, freezeSolo ? 0 : dt);
-    world.update(freezeSolo ? 0 : dt, physics.position);
+    world.update(freezeSolo ? 0 : dt, physics.position, camera.position);
     const papi = world.updatePapi(physics.position);
     cameraRig.update(physics, dt);
     spotterAvatar.update(dt);
@@ -684,6 +722,7 @@ function animate(now) {
             stallWarning: snap.stallWarning,
             sinkRateWarning: snap.sinkRateWarning,
             gearWarning: snap.gearWarning,
+            goAroundActive: snap.goAroundActive,
             rolloutComplete: snap.rolloutComplete,
             crashed: snap.crashed,
             touchdownRecord: snap.touchdownRecord
@@ -700,7 +739,7 @@ function animate(now) {
     remotePlane.quaternion.slerp(remotePlane.targetQuat, lerpRate);
 
     aircraft.syncFromPhysics(remotePlane, dt);
-    world.update(dt, remotePlane.position);
+    world.update(dt, remotePlane.position, camera.position);
     const papi = world.updatePapi(remotePlane.position);
 
     spotter.update(dt, appState === 'playing' ? keys : new Set(), remotePlane.position);

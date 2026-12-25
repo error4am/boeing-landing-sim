@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import { createNoise } from './ProceduralNoise.js';
+import {
+  createGrassDetailMaps,
+  createAsphaltPbrMaps,
+  createConcretePbrMaps
+} from './PbrMaps.js';
 
 /**
  * Single runway geometry constants (Runway 36 facing -Z).
@@ -20,45 +26,31 @@ function smoothstep(edge0, edge1, x) {
   return t * t * (3 - 2 * t);
 }
 
-/**
- * Deterministic hash-based value noise for non-repeating terrain/pasture generation.
- */
-function hash2(x, y) {
-  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
-  return s - Math.floor(s);
+function quinticSmoothstep(edge0, edge1, x) {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * t * (t * (t * 6 - 15) + 10);
 }
 
-function vnoise(x, y) {
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const fx = x - ix;
-  const fy = y - iy;
-  const ux = fx * fx * (3 - 2 * fx);
-  const uy = fy * fy * (3 - 2 * fy);
-  const a = hash2(ix, iy);
-  const b = hash2(ix + 1, iy);
-  const c = hash2(ix, iy + 1);
-  const d = hash2(ix + 1, iy + 1);
-  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+let activeTerrainSeed = 4821;
+let terrainNoise = createNoise(activeTerrainSeed);
+
+export function getTerrainSeed() {
+  return activeTerrainSeed;
 }
 
-function fbm(x, y, octaves = 4) {
-  let val = 0;
-  let amp = 0.5;
-  let freq = 1;
-  for (let i = 0; i < octaves; i++) {
-    val += amp * vnoise(x * freq, y * freq);
-    freq *= 2.02;
-    amp *= 0.5;
-  }
-  return val;
+export function setTerrainSeed(seed) {
+  const normalized = Math.max(1, Math.min(999999, Math.floor(Number(seed) || 4821)));
+  activeTerrainSeed = normalized;
+  terrainNoise = createNoise(activeTerrainSeed);
+  return activeTerrainSeed;
 }
 
 /**
- * Deterministic green terrain elevation function.
+ * Deterministic seeded procedural green terrain elevation function.
  * Strictly flat (0.0 m) inside the runway and approach/departure corridor so the
  * runway never clips and landing gear physics always sit cleanly on y = 0.
- * Smoothly blends into lush rolling valley hills (120–240 m in the far distance).
+ * Smoothly blends into domain-warped FBM hills + ridged multifractal ridges
+ * rising organically up to ~240–320 m in the distance.
  */
 export function getTerrainHeight(x, z) {
   const dx = Math.max(0, Math.abs(x) - 190);
@@ -69,19 +61,32 @@ export function getTerrainHeight(x, z) {
   const dist = Math.hypot(dx, dz);
   if (dist <= 0) return 0;
 
-  const nearBlend = smoothstep(0, 1200, dist);
-  const farBlend = smoothstep(1000, 4800, dist);
+  const nearBlend = quinticSmoothstep(0, 1250, dist);
+  const farBlend = quinticSmoothstep(900, 4600, dist);
 
-  const rolling =
-    Math.sin(x * 0.00085 + 0.35) * Math.cos(z * 0.0008 - 0.15) * 48 +
-    Math.sin((x + z * 0.55) * 0.00175) * 26 +
-    Math.cos((x * 0.68 - z) * 0.00055 + 1.1) * 42 +
-    Math.sin(x * 0.0034 - z * 0.0029) * 10.5;
+  // Domain-warped FBM rolling green hills (organic, zero periodicity)
+  const warped = terrainNoise.warpedFbm2D(x * 0.00038, z * 0.00038, {
+    octaves: 5,
+    warpScale: 0.78,
+    warpAmp: 0.62
+  });
+  const rollingHills = Math.max(0, (warped * 0.5 + 0.52) * 145);
 
-  const ridges = Math.max(0, Math.sin(x * 0.00042 - 0.8) * Math.cos(z * 0.00039 + 0.5) + 0.45) * 135 * farBlend;
-  const valleyRise = nearBlend * 22 + farBlend * 38;
+  // Ridged multifractal crests & valley flanks in the mid/far distance
+  const ridges =
+    terrainNoise.ridged2D(x * 0.00024 + 4.1, z * 0.00024 - 2.7, {
+      octaves: 4,
+      lacunarity: 2.1,
+      gain: 0.5
+    }) *
+    210 *
+    farBlend;
 
-  return Math.max(0, (rolling * 0.65 + valleyRise) * nearBlend + ridges);
+  // Fine local undulation so hillsides feel sculpted even on go-arounds
+  const micro = terrainNoise.fbm2D(x * 0.0022, z * 0.0022, { octaves: 3 }) * 14;
+  const valleyBase = nearBlend * 12 + farBlend * 24;
+
+  return Math.max(0, (rollingHills + micro + valleyBase) * nearBlend + ridges);
 }
 
 /**
@@ -234,19 +239,24 @@ function createMacroCountrysideTexture() {
     ctx.fillRect(innerX0 + (i / laneCount) * innerW, wzToPx(-3080), innerW / laneCount, wzToPx(110) - wzToPx(-3080));
   }
 
-  // Fine noise overlay so even close inspection has no flat plastic paint
+  // Procedural domain-warped FBM organic meadow variation Overlay
   const img = ctx.getImageData(0, 0, size, size);
   const d = img.data;
   for (let y = 0; y < size; y += 2) {
     for (let x = 0; x < size; x += 2) {
-      const n = (fbm(x * 0.045, y * 0.045, 2) - 0.5) * 20;
+      const wn = terrainNoise.warpedFbm2D(x * 0.0085, y * 0.0085, {
+        octaves: 3,
+        warpScale: 0.75,
+        warpAmp: 0.5
+      });
+      const n = wn * 28;
       const idx = (y * size + x) * 4;
       for (const oy of [0, 1]) {
         for (const ox of [0, 1]) {
           const i2 = idx + (oy * size + ox) * 4;
-          d[i2] = Math.max(0, Math.min(255, d[i2] + n * 0.85));
+          d[i2] = Math.max(0, Math.min(255, d[i2] + n * 0.82));
           d[i2 + 1] = Math.max(0, Math.min(255, d[i2 + 1] + n));
-          d[i2 + 2] = Math.max(0, Math.min(255, d[i2 + 2] + n * 0.65));
+          d[i2 + 2] = Math.max(0, Math.min(255, d[i2 + 2] + n * 0.62));
         }
       }
     }
@@ -289,25 +299,30 @@ function createAsphaltMaps() {
   const bd = bImg.data;
   const rd = rImg.data;
 
+  const asphaltNoise = createNoise(4242);
   let seed = 4242;
   const rand = () => {
     seed = (seed * 48271) % 2147483647;
     return (seed - 1) / 2147483646;
   };
 
-  for (let i = 0; i < dd.length; i += 4) {
-    const agg = (rand() - 0.5) * 34;
-    const coarse = (rand() - 0.5) * 14;
-    const v = agg + coarse;
-    dd[i] = Math.max(0, Math.min(255, dd[i] + v));
-    dd[i + 1] = Math.max(0, Math.min(255, dd[i + 1] + v));
-    dd[i + 2] = Math.max(0, Math.min(255, dd[i + 2] + v * 1.04));
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      const agg = (rand() - 0.5) * 32;
+      // Seamless periodic-ish multi-octave weathering stains on asphalt
+      const stain = asphaltNoise.fbm2D((x / size) * 6.0, (y / size) * 6.0, { octaves: 3 }) * 22;
+      const v = agg + stain;
+      dd[i] = Math.max(0, Math.min(255, dd[i] + v));
+      dd[i + 1] = Math.max(0, Math.min(255, dd[i + 1] + v));
+      dd[i + 2] = Math.max(0, Math.min(255, dd[i + 2] + v * 1.04));
 
-    const bv = Math.max(0, Math.min(255, 128 + agg * 2.2));
-    bd[i] = bd[i + 1] = bd[i + 2] = bv;
+      const bv = Math.max(0, Math.min(255, 128 + agg * 2.1 + stain * 0.9));
+      bd[i] = bd[i + 1] = bd[i + 2] = bv;
 
-    const rv = Math.max(130, Math.min(248, 212 - coarse * 2.0));
-    rd[i] = rd[i + 1] = rd[i + 2] = rv;
+      const rv = Math.max(125, Math.min(248, 210 - stain * 2.6));
+      rd[i] = rd[i + 1] = rd[i + 2] = rv;
+    }
   }
   dCtx.putImageData(dImg, 0, 0);
   bCtx.putImageData(bImg, 0, 0);
@@ -429,6 +444,93 @@ function createChevronTexture() {
  * clouds, non-tiling green countryside terrain, and single detailed asphalt runway
  * with ALSF-2 approach lights & PAPI. Strictly no buildings, hangars, or towers.
  */
+export const ENVIRONMENT_PRESETS = [
+  { id: 'golden', name: 'GOLDEN', label: 'Golden', sub: 'Clear' },
+  { id: 'night', name: 'NIGHT', label: 'Night', sub: 'Stars' },
+  { id: 'rain', name: 'RAIN', label: 'Rain', sub: 'Wet IMC' }
+];
+
+const ENV_CONFIG = {
+  golden: {
+    topColor: 0x1f5ca8,
+    midColor: 0x69a4dc,
+    horizonColor: 0xe6dfd3,
+    sunColor: 0xfff0d1,
+    fogColor: 0xd8e2ea,
+    fogDensity: 0.000115,
+    sunLightColor: 0xffe9c7,
+    sunIntensity: 2.55,
+    hemiSky: 0xc2dcfa,
+    hemiGround: 0x4f6d3b,
+    hemiIntensity: 0.82,
+    fillColor: 0xaad0f5,
+    fillIntensity: 0.52,
+    cloudColor: 0xffffff,
+    cloudOpacityMult: 1.0,
+    haloMult: 1.0,
+    starIntensity: 0.0,
+    overcast: 0.0,
+    wet: false,
+    rain: false,
+    envZenith: [0.16, 0.38, 0.72],
+    envHorizon: [0.95, 0.90, 0.82],
+    envGround: [0.24, 0.34, 0.18],
+    envSunGlow: 3.2
+  },
+  night: {
+    topColor: 0x030712,
+    midColor: 0x0b1630,
+    horizonColor: 0x162642,
+    sunColor: 0xdbeafe,
+    fogColor: 0x0a1324,
+    fogDensity: 0.00016,
+    sunLightColor: 0xb9d3f8,
+    sunIntensity: 0.58,
+    hemiSky: 0x263f6b,
+    hemiGround: 0x0d1522,
+    hemiIntensity: 0.42,
+    fillColor: 0x3b5998,
+    fillIntensity: 0.25,
+    cloudColor: 0x334155,
+    cloudOpacityMult: 0.42,
+    haloMult: 1.95,
+    starIntensity: 1.0,
+    overcast: 0.0,
+    wet: false,
+    rain: false,
+    envZenith: [0.015, 0.03, 0.07],
+    envHorizon: [0.06, 0.10, 0.18],
+    envGround: [0.015, 0.025, 0.03],
+    envSunGlow: 0.85
+  },
+  rain: {
+    topColor: 0x4b5868,
+    midColor: 0x6b7888,
+    horizonColor: 0x9aa6b3,
+    sunColor: 0xd8dee6,
+    fogColor: 0x8694a3,
+    fogDensity: 0.00052,
+    sunLightColor: 0xdce4ee,
+    sunIntensity: 0.75,
+    hemiSky: 0x98a6b5,
+    hemiGround: 0x3d483a,
+    hemiIntensity: 0.92,
+    fillColor: 0x8b9aaa,
+    fillIntensity: 0.48,
+    cloudColor: 0x9aa5b1,
+    cloudOpacityMult: 1.15,
+    haloMult: 1.55,
+    starIntensity: 0.0,
+    overcast: 1.0,
+    wet: true,
+    rain: true,
+    envZenith: [0.28, 0.33, 0.39],
+    envHorizon: [0.58, 0.62, 0.68],
+    envGround: [0.16, 0.20, 0.15],
+    envSunGlow: 0.35
+  }
+};
+
 export class LandingWorld {
   constructor(scene) {
     this.scene = scene;
@@ -440,12 +542,33 @@ export class LandingWorld {
 
     this.glowTex = createGlowTexture();
     this.cloudGroups = [];
+    this.cloudMats = [];
+    this.haloEntries = [];
     this.rabbitSprites = [];
     this.rabbitTimer = 0;
+    this.skyTime = 0;
+    this.skyUniforms = null;
+    this.envId = 'golden';
+    this.envRT = null;
+    this.terrainMesh = null;
+    this.terrainMat = null;
+    this.terrainMacroTex = null;
+    this.rwyMat = null;
+    this.concreteMat = null;
+    this.shoulderMat = null;
+    this.rainLines = null;
+    this.rainPositions = null;
+    this.terrainShaderUniforms = {
+      uSeedOffset: { value: this._seedToOffset(activeTerrainSeed) },
+      uSunDir: { value: this.sunDir },
+      uDetailNormalMap: { value: null },
+      uDetailRoughnessMap: { value: null }
+    };
 
     this._buildSky();
     this._buildLighting();
     this._buildClouds();
+    this._buildRain();
     this._buildTerrain();
     this._buildRunway();
     this._buildRunwayLights();
@@ -453,11 +576,16 @@ export class LandingWorld {
     this._buildPapi();
   }
 
+  _seedToOffset(seed) {
+    return new THREE.Vector2(((seed * 37.1) % 500) - 250, ((seed * 73.9) % 500) - 250);
+  }
+
   /**
    * Builds a procedural PMREM sky/sun/meadow environment map so clearcoat paint,
    * chrome engine intake lips, leading edges, and cockpit glass reflect the real sky.
    */
   buildEnvironmentMap(renderer) {
+    const cfg = ENV_CONFIG[this.envId] || ENV_CONFIG.golden;
     const pmrem = new THREE.PMREMGenerator(renderer);
     pmrem.compileEquirectangularShader();
 
@@ -466,7 +594,11 @@ export class LandingWorld {
     const envSkyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       uniforms: {
-        sunDir: { value: this.sunDir }
+        sunDir: { value: this.sunDir },
+        uZenith: { value: new THREE.Color(...cfg.envZenith) },
+        uHorizon: { value: new THREE.Color(...cfg.envHorizon) },
+        uGround: { value: new THREE.Color(...cfg.envGround) },
+        uSunGlow: { value: cfg.envSunGlow }
       },
       vertexShader: `
         varying vec3 vDir;
@@ -477,46 +609,119 @@ export class LandingWorld {
       `,
       fragmentShader: `
         uniform vec3 sunDir;
+        uniform vec3 uZenith;
+        uniform vec3 uHorizon;
+        uniform vec3 uGround;
+        uniform float uSunGlow;
         varying vec3 vDir;
         void main() {
           vec3 d = normalize(vDir);
           float h = d.y;
-          vec3 zenith = vec3(0.16, 0.38, 0.72);
-          vec3 horizon = vec3(0.95, 0.90, 0.82);
-          vec3 ground = vec3(0.24, 0.34, 0.18);
           vec3 col = h >= 0.0
-            ? mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.58))
-            : mix(horizon * 0.65, ground, pow(clamp(-h, 0.0, 1.0), 0.45));
+            ? mix(uHorizon, uZenith, pow(clamp(h, 0.0, 1.0), 0.58))
+            : mix(uHorizon * 0.65, uGround, pow(clamp(-h, 0.0, 1.0), 0.45));
           float sunDot = max(dot(d, sunDir), 0.0);
-          col += vec3(3.2, 2.5, 1.7) * pow(sunDot, 120.0);
-          col += vec3(0.9, 0.65, 0.4) * pow(sunDot, 10.0) * 0.45;
+          col += vec3(1.0, 0.85, 0.65) * pow(sunDot, 120.0) * uSunGlow;
+          col += vec3(0.9, 0.65, 0.4) * pow(sunDot, 10.0) * (uSunGlow * 0.14);
           gl_FragColor = vec4(col, 1.0);
         }
       `
     });
     envScene.add(new THREE.Mesh(envSkyGeo, envSkyMat));
 
-    const envRT = pmrem.fromScene(envScene, 0.02);
-    this.scene.environment = envRT.texture;
+    const prevRT = this.envRT;
+    const nextRT = pmrem.fromScene(envScene, 0.02);
+    this.envRT = nextRT;
+    this.scene.environment = nextRT.texture;
+    if (prevRT) prevRT.dispose();
     envSkyGeo.dispose();
     envSkyMat.dispose();
     pmrem.dispose();
+  }
+
+  /**
+   * Switches between Golden Hour, Night (starry sky + glowing runway lights),
+   * and Rain & Fog (low-visibility IMC + falling rain + wet specular runway).
+   */
+  setEnvironment(envId, renderer) {
+    const cfg = ENV_CONFIG[envId] || ENV_CONFIG.golden;
+    this.envId = ENV_CONFIG[envId] ? envId : 'golden';
+
+    if (this.skyUniforms) {
+      this.skyUniforms.topColor.value.setHex(cfg.topColor);
+      this.skyUniforms.midColor.value.setHex(cfg.midColor);
+      this.skyUniforms.horizonColor.value.setHex(cfg.horizonColor);
+      this.skyUniforms.sunColor.value.setHex(cfg.sunColor);
+      this.skyUniforms.uStarIntensity.value = cfg.starIntensity;
+      this.skyUniforms.uOvercast.value = cfg.overcast;
+    }
+
+    if (this.scene.fog) {
+      this.scene.fog.color.setHex(cfg.fogColor);
+      this.scene.fog.density = cfg.fogDensity;
+    }
+
+    this.sun.color.setHex(cfg.sunLightColor);
+    this.sun.intensity = cfg.sunIntensity;
+    this.hemi.color.setHex(cfg.hemiSky);
+    this.hemi.groundColor.setHex(cfg.hemiGround);
+    this.hemi.intensity = cfg.hemiIntensity;
+    this.skyFill.color.setHex(cfg.fillColor);
+    this.skyFill.intensity = cfg.fillIntensity;
+
+    for (const c of this.cloudMats) {
+      c.mat.color.setHex(cfg.cloudColor);
+      c.mat.opacity = Math.min(0.95, c.baseOpacity * cfg.cloudOpacityMult);
+    }
+
+    for (const h of this.haloEntries) {
+      h.sprite.scale.setScalar(h.baseScale * cfg.haloMult);
+    }
+
+    // Wet-runway specular reflections over existing PBR normal & roughness maps
+    if (this.rwyMat) {
+      this.rwyMat.roughness = cfg.wet ? 0.34 : 1.0;
+      this.rwyMat.metalness = cfg.wet ? 0.22 : 0.04;
+      this.rwyMat.envMapIntensity = cfg.wet ? 2.4 : 1.0;
+      this.rwyMat.needsUpdate = true;
+    }
+    if (this.concreteMat) {
+      this.concreteMat.roughness = cfg.wet ? 0.42 : 1.0;
+      this.concreteMat.metalness = cfg.wet ? 0.14 : 0.02;
+      this.concreteMat.envMapIntensity = cfg.wet ? 1.85 : 1.0;
+    }
+    if (this.shoulderMat) {
+      this.shoulderMat.roughness = cfg.wet ? 0.5 : 1.0;
+    }
+
+    if (this.rainLines) {
+      this.rainLines.visible = cfg.rain;
+    }
+
+    if (renderer) {
+      this.buildEnvironmentMap(renderer);
+    }
+    return this.envId;
   }
 
   _buildSky() {
     this.scene.fog = new THREE.FogExp2(0xd8e2ea, 0.000115);
 
     const skyGeo = new THREE.SphereGeometry(11500, 48, 28);
+    this.skyUniforms = {
+      topColor: { value: new THREE.Color(0x1f5ca8) },
+      midColor: { value: new THREE.Color(0x69a4dc) },
+      horizonColor: { value: new THREE.Color(0xe6dfd3) },
+      sunColor: { value: new THREE.Color(0xfff0d1) },
+      sunDir: { value: this.sunDir },
+      uTime: { value: 0 },
+      uStarIntensity: { value: 0.0 },
+      uOvercast: { value: 0.0 }
+    };
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
-      uniforms: {
-        topColor: { value: new THREE.Color(0x1f5ca8) },
-        midColor: { value: new THREE.Color(0x69a4dc) },
-        horizonColor: { value: new THREE.Color(0xe6dfd3) },
-        sunColor: { value: new THREE.Color(0xfff0d1) },
-        sunDir: { value: this.sunDir }
-      },
+      uniforms: this.skyUniforms,
       vertexShader: `
         varying vec3 vWorldPos;
         void main() {
@@ -531,19 +736,87 @@ export class LandingWorld {
         uniform vec3 horizonColor;
         uniform vec3 sunColor;
         uniform vec3 sunDir;
+        uniform float uTime;
+        uniform float uStarIntensity;
+        uniform float uOvercast;
         varying vec3 vWorldPos;
+
+        float sHash(vec2 p) {
+          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+        }
+        float sNoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+          return mix(
+            mix(sHash(i), sHash(i + vec2(1.0, 0.0)), u.x),
+            mix(sHash(i + vec2(0.0, 1.0)), sHash(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+        float sFbm(vec2 p) {
+          float v = 0.0;
+          float a = 0.5;
+          mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+          for (int i = 0; i < 4; i++) {
+            v += a * sNoise(p);
+            p = m * p * 2.04 + vec2(1.7, 9.2);
+            a *= 0.5;
+          }
+          return v;
+        }
+
         void main() {
           vec3 dir = normalize(vWorldPos);
           float h = clamp(dir.y, 0.0, 1.0);
           vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.24, h));
           col = mix(col, topColor, smoothstep(0.20, 0.85, h));
 
-          // Warm Mie scattering band toward afternoon sun
           float sunDot = max(dot(dir, sunDir), 0.0);
+          float clearFactor = 1.0 - uOvercast;
           float horizonBand = pow(1.0 - h, 4.0);
-          col += vec3(0.95, 0.72, 0.45) * horizonBand * (0.14 + pow(sunDot, 3.0) * 0.34);
-          col += sunColor * pow(sunDot, 16.0) * 0.22;
-          col += vec3(1.0, 0.96, 0.88) * pow(sunDot, 320.0) * 1.4;
+
+          // Warm Mie scattering band (daytime) / cool faint horizon glow (night)
+          vec3 mieTint = mix(vec3(0.95, 0.72, 0.45), vec3(0.18, 0.28, 0.45), uStarIntensity);
+          col += mieTint * horizonBand * (0.14 + pow(sunDot, 3.0) * 0.34) * clearFactor;
+          col += sunColor * pow(sunDot, 16.0) * 0.22 * clearFactor * (1.0 - uStarIntensity * 0.65);
+
+          // Procedural natural non-grid starry night sky + subtle silver moon glow
+          if (uStarIntensity > 0.01 && dir.y > 0.03) {
+            vec3 sp = dir * 135.0;
+            vec3 cell = floor(sp);
+            vec3 f = fract(sp) - 0.5;
+            float r1 = sHash(cell.xy * 1.13 + cell.z * 7.31);
+            float r2 = sHash(cell.yz * 2.17 + cell.x * 5.19);
+            float r3 = sHash(cell.zx * 3.07 + cell.y * 9.11);
+            vec3 starOffset = (vec3(r1, r2, r3) - 0.5) * 0.65;
+            float dStar = length(f - starOffset);
+            float exists = step(0.955, r1 * r2 * 1.05 + r3 * 0.25);
+            float twinkle = 0.72 + 0.28 * sin(uTime * 2.2 + r2 * 48.0);
+            float size = 0.06 + r3 * 0.09;
+            float star = exists * smoothstep(size, 0.0, dStar) * smoothstep(0.03, 0.22, dir.y) * twinkle;
+            vec3 starCol = mix(vec3(0.84, 0.90, 1.0), vec3(1.0, 0.94, 0.85), r2);
+            col += starCol * star * uStarIntensity * (0.8 + r3 * 0.8);
+            // Subtle moon disc aligned near sunDir
+            col += vec3(0.90, 0.95, 1.0) * pow(sunDot, 680.0) * 1.6 * uStarIntensity;
+          }
+
+          // Procedural FBM high-altitude wispy cirrus & overcast storm deck
+          if (dir.y > 0.02) {
+            vec2 skyUv = dir.xz / (dir.y + 0.14);
+            float drift = uTime * (0.008 + uOvercast * 0.014);
+            float cirrus = sFbm(skyUv * vec2(1.1, 2.2) + vec2(drift, drift * 0.3));
+            float wispMask = smoothstep(0.50 - uOvercast * 0.28, 0.84, cirrus) * smoothstep(0.02, 0.22, dir.y) * (1.0 - smoothstep(0.75, 0.98, dir.y));
+            vec3 cLight = mix(
+              mix(vec3(0.94, 0.94, 0.96), vec3(1.0, 0.92, 0.80), pow(sunDot, 2.0)),
+              vec3(0.46, 0.52, 0.58),
+              uOvercast
+            );
+            cLight = mix(cLight, vec3(0.18, 0.23, 0.34), uStarIntensity * 0.78);
+            col = mix(col, cLight, wispMask * (0.42 + uOvercast * 0.35));
+          }
+
+          col += vec3(1.0, 0.96, 0.88) * pow(sunDot, 320.0) * 1.4 * clearFactor * (1.0 - uStarIntensity);
           gl_FragColor = vec4(col, 1.0);
         }
       `
@@ -555,6 +828,7 @@ export class LandingWorld {
   _buildLighting() {
     const hemi = new THREE.HemisphereLight(0xc2dcfa, 0x4f6d3b, 0.82);
     this.scene.add(hemi);
+    this.hemi = hemi;
 
     const sun = new THREE.DirectionalLight(0xffe9c7, 2.55);
     sun.position.copy(this.sunOffset);
@@ -575,6 +849,38 @@ export class LandingWorld {
     const skyFill = new THREE.DirectionalLight(0xaad0f5, 0.52);
     skyFill.position.set(-160, 110, -130);
     this.scene.add(skyFill);
+    this.skyFill = skyFill;
+  }
+
+  _buildRain() {
+    const count = 1400;
+    const positions = new Float32Array(count * 6);
+    for (let i = 0; i < count; i++) {
+      const rx = (Math.random() - 0.5) * 140;
+      const ry = Math.random() * 75;
+      const rz = (Math.random() - 0.5) * 140;
+      const idx = i * 6;
+      positions[idx] = rx;
+      positions[idx + 1] = ry;
+      positions[idx + 2] = rz;
+      positions[idx + 3] = rx - 0.45;
+      positions[idx + 4] = ry - 2.8;
+      positions[idx + 5] = rz - 0.65;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.LineBasicMaterial({
+      color: 0xd0dce8,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false
+    });
+    const lines = new THREE.LineSegments(geo, mat);
+    lines.frustumCulled = false;
+    lines.visible = false;
+    this.scene.add(lines);
+    this.rainLines = lines;
+    this.rainPositions = positions;
   }
 
   _buildClouds() {
@@ -595,13 +901,15 @@ export class LandingWorld {
 
       const puffCount = 3 + Math.floor(rand() * 4);
       for (let p = 0; p < puffCount; p++) {
+        const baseOpacity = 0.72 + rand() * 0.18;
         const mat = new THREE.SpriteMaterial({
           map: cloudTex,
           color: 0xffffff,
           transparent: true,
-          opacity: 0.72 + rand() * 0.18,
+          opacity: baseOpacity,
           depthWrite: false
         });
+        this.cloudMats.push({ mat, baseOpacity });
         const sp = new THREE.Sprite(mat);
         const w = 380 + rand() * 440;
         const h = w * (0.34 + rand() * 0.14);
@@ -619,29 +927,43 @@ export class LandingWorld {
     }
   }
 
-  _buildTerrain() {
+  _createTerrainGeometry() {
     const size = 16000;
-    const segs = 220;
+    const segs = 260;
     const geo = new THREE.PlaneGeometry(size, size, segs, segs);
     geo.rotateX(-Math.PI / 2);
 
     const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const z = pos.getZ(i);
+      pos.setY(i, getTerrainHeight(x, z));
+    }
+    geo.computeVertexNormals();
+
+    // Slope- & elevation-aware vertex shading for rich green valleys & pine-olive crests
+    const nrm = geo.attributes.normal;
     const colors = new Float32Array(pos.count * 3);
-    const lowCol = new THREE.Color(0x9bb087);
-    const midCol = new THREE.Color(0x8fa87b);
-    const highCol = new THREE.Color(0x6d8464);
+    const valleyCol = new THREE.Color(0x9fb488);
+    const slopeCol = new THREE.Color(0x88a472);
+    const ridgeCol = new THREE.Color(0x5e7655);
+    const steepCol = new THREE.Color(0x74775c);
     const c = new THREE.Color();
 
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
       const z = pos.getZ(i);
-      const y = getTerrainHeight(x, z);
-      pos.setY(i, y);
+      const y = pos.getY(i);
+      const ny = nrm.getY(i);
+      const slope = Math.max(0, Math.min(1, (1 - ny) * 5.2));
 
-      if (y < 32) {
-        c.lerpColors(lowCol, midCol, y / 32);
+      if (y < 45) {
+        c.lerpColors(valleyCol, slopeCol, y / 45);
       } else {
-        c.lerpColors(midCol, highCol, Math.min(1, (y - 32) / 140));
+        c.lerpColors(slopeCol, ridgeCol, Math.min(1, (y - 45) / 160));
+      }
+      if (slope > 0.05) {
+        c.lerp(steepCol, slope * 0.55);
       }
       // Subtle brighten right around the mowed airfield strip
       if (Math.abs(x) < 130 && z < 160 && z > -3120) {
@@ -653,63 +975,176 @@ export class LandingWorld {
     }
 
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    geo.computeVertexNormals();
+    return geo;
+  }
 
+  _buildTerrain() {
+    const geo = this._createTerrainGeometry();
     const macroTex = createMacroCountrysideTexture();
+    const grassPbr = createGrassDetailMaps(512);
+    this.terrainMacroTex = macroTex;
+
     const mat = new THREE.MeshStandardMaterial({
       map: macroTex,
       vertexColors: true,
-      roughness: 0.96,
+      roughness: 1.0,
       metalness: 0.0
     });
 
-    // Inject world-space multi-scale micro-grass detail shader to remove all flatness
-    // close to the ground while staying seamless with zero tiling from high altitude.
+    const uniforms = this.terrainShaderUniforms;
+    uniforms.uDetailNormalMap.value = grassPbr.normalMap;
+    uniforms.uDetailRoughnessMap.value = grassPbr.roughnessMap;
+
+    // Multi-octave GLSL 2D Gradient FBM + world-space Sobel PBR normal mapping
+    // + calibrated dual-scale roughness mapping & steep-slope stratification.
     mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uSeedOffset = uniforms.uSeedOffset;
+      shader.uniforms.uSunDir = uniforms.uSunDir;
+      shader.uniforms.uDetailNormalMap = uniforms.uDetailNormalMap;
+      shader.uniforms.uDetailRoughnessMap = uniforms.uDetailRoughnessMap;
+
       shader.vertexShader = shader.vertexShader
-        .replace('#include <common>', '#include <common>\nvarying vec3 vTerrainWorld;')
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vTerrainWorld;
+           varying vec3 vTerrainNormal;`
+        )
         .replace(
           '#include <begin_vertex>',
-          '#include <begin_vertex>\nvTerrainWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;'
+          `#include <begin_vertex>
+           vTerrainWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+           vTerrainNormal = normalize(mat3(modelMatrix) * objectNormal);`
         );
 
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <common>',
           `#include <common>
+           uniform vec2 uSeedOffset;
+           uniform vec3 uSunDir;
+           uniform sampler2D uDetailNormalMap;
+           uniform sampler2D uDetailRoughnessMap;
            varying vec3 vTerrainWorld;
-           float tHash(vec2 p) {
-             return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+           varying vec3 vTerrainNormal;
+
+           vec2 gHash2(vec2 p) {
+             p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+             return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
            }
-           float tNoise(vec2 p) {
+           float gNoise(vec2 p) {
              vec2 i = floor(p);
              vec2 f = fract(p);
-             vec2 u = f * f * (3.0 - 2.0 * f);
-             return mix(
-               mix(tHash(i), tHash(i + vec2(1.0, 0.0)), u.x),
-               mix(tHash(i + vec2(0.0, 1.0)), tHash(i + vec2(1.0, 1.0)), u.x),
-               u.y
-             );
+             vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+             float a = dot(gHash2(i + vec2(0.0, 0.0)), f - vec2(0.0, 0.0));
+             float b = dot(gHash2(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0));
+             float c = dot(gHash2(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0));
+             float d = dot(gHash2(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
+             return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+           }
+           float gFbm(vec2 p) {
+             float v = 0.0;
+             float a = 0.5;
+             mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+             for (int i = 0; i < 4; i++) {
+               v += a * gNoise(p);
+               p = rot * p * 2.03 + vec2(1.3, 7.1);
+               a *= 0.5;
+             }
+             return v;
            }`
         )
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
+           vec2 wp = vTerrainWorld.xz + uSeedOffset;
            float distCam = length(vTerrainWorld.xz - cameraPosition.xz);
-           float nBroad = tNoise(vTerrainWorld.xz * 0.012);
-           float nMed = tNoise(vTerrainWorld.xz * 0.095);
-           float nFine = tNoise(vTerrainWorld.xz * 0.65);
-           float nearMask = 1.0 - smoothstep(180.0, 1600.0, distCam);
-           float detail = (nBroad - 0.5) * 0.16 + (nMed - 0.5) * 0.18 * (0.35 + 0.65 * nearMask) + (nFine - 0.5) * 0.14 * nearMask;
+           float nearMask = 1.0 - smoothstep(160.0, 1900.0, distCam);
+
+           // Domain-warped organic meadow & pasture FBM variation
+           vec2 warp = vec2(gFbm(wp * 0.0022), gFbm(wp * 0.0022 + vec2(5.2, 1.3)));
+           float nMacro = gFbm(wp * 0.0038 + warp * 0.65);
+           float nMed = gFbm(wp * 0.024);
+           float nFine = gNoise(wp * 0.36);
+
+           float detail = nMacro * 0.24 + nMed * 0.16 * (0.35 + 0.65 * nearMask) + nFine * 0.10 * nearMask;
            diffuseColor.rgb *= (1.0 + detail);
-           // Slight warm sunlit highlight variation across meadows
-           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.07, 1.03, 0.88), smoothstep(0.58, 0.92, nBroad) * 0.25);`
+
+           // Sunlit golden-sage meadow patches vs cool deep-emerald hollows
+           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.10, 1.04, 0.85), smoothstep(0.10, 0.45, nMacro) * 0.32);
+           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.84, 0.94, 0.86), smoothstep(-0.45, -0.10, nMacro) * 0.28);
+
+           // Steep-slope earthy stratification on hillsides & ridges
+           float slope = clamp(1.0 - vTerrainNormal.y, 0.0, 1.0);
+           float strata = gNoise(vec2(vTerrainWorld.y * 0.14, nMacro * 3.0));
+           vec3 rockTint = vec3(0.32, 0.33, 0.27) * (0.9 + 0.2 * strata);
+           diffuseColor.rgb = mix(diffuseColor.rgb, rockTint, smoothstep(0.08, 0.32, slope) * 0.68);`
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+           {
+             vec3 wN = normalize(vTerrainNormal);
+             vec3 wT = normalize(vec3(1.0, 0.0, 0.0) - wN * wN.x);
+             vec3 wB = normalize(cross(wN, wT));
+
+             vec2 wpN = vTerrainWorld.xz + uSeedOffset;
+             float dCamN = length(vTerrainWorld.xz - cameraPosition.xz);
+             float nearN = 1.0 - smoothstep(140.0, 1800.0, dCamN);
+
+             // Dual-scale world-space Sobel grass normal map transformed cleanly into view space
+             vec3 nMid = texture2D(uDetailNormalMap, wpN * 0.018).xyz * 2.0 - 1.0;
+             vec3 nClose = texture2D(uDetailNormalMap, wpN * 0.145).xyz * 2.0 - 1.0;
+             vec3 tsN = normalize(vec3(
+               (nMid.x * 0.55 + nClose.x * 0.95 * nearN) * 0.85,
+               (nMid.y * 0.55 + nClose.y * 0.95 * nearN) * 0.85,
+               1.0
+             ));
+
+             vec3 worldPerturbed = normalize(wT * tsN.x + wB * tsN.y + wN * tsN.z);
+             normal = normalize(mat3(viewMatrix) * worldPerturbed);
+           }`
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+           {
+             vec2 wpR = vTerrainWorld.xz + uSeedOffset;
+             float rMid = texture2D(uDetailRoughnessMap, wpR * 0.018).g;
+             float rClose = texture2D(uDetailRoughnessMap, wpR * 0.145).g;
+             float rFbm = gFbm(wpR * 0.012);
+             roughnessFactor = clamp(mix(rMid, rClose, 0.55) + rFbm * 0.14 - 0.05, 0.68, 1.0);
+           }`
         );
     };
 
     const terrain = new THREE.Mesh(geo, mat);
     terrain.receiveShadow = true;
+    this.terrainMesh = terrain;
+    this.terrainMat = mat;
     this.scene.add(terrain);
+  }
+
+  /**
+   * Live-rebuilds the procedural green terrain heightfield & meadow map
+   * when a new terrain seed is chosen or synced in multiplayer.
+   */
+  rebuildTerrain(seed) {
+    setTerrainSeed(seed);
+    if (!this.terrainMesh) return;
+
+    const oldGeo = this.terrainMesh.geometry;
+    this.terrainMesh.geometry = this._createTerrainGeometry();
+    oldGeo.dispose();
+
+    const oldTex = this.terrainMacroTex;
+    const newTex = createMacroCountrysideTexture();
+    this.terrainMacroTex = newTex;
+    this.terrainMat.map = newTex;
+    this.terrainMat.needsUpdate = false;
+    if (oldTex) oldTex.dispose();
+
+    this.terrainShaderUniforms.uSeedOffset.value.copy(this._seedToOffset(activeTerrainSeed));
   }
 
   _buildRunway() {
@@ -731,12 +1166,17 @@ export class LandingWorld {
     gravel.receiveShadow = true;
     this.scene.add(gravel);
 
-    // Paved asphalt shoulder / blast pad perimeter
+    // Paved asphalt shoulder / blast pad perimeter with normal + roughness maps
+    const shoulderMaps = createAsphaltPbrMaps(512, [4, 140]);
     const shoulderGeo = new THREE.PlaneGeometry(shoulderWidth, length + 140);
     shoulderGeo.rotateX(-Math.PI / 2);
     const shoulderMat = new THREE.MeshStandardMaterial({
-      color: 0x3b3f47,
-      roughness: 0.92,
+      color: 0x9aa2ad,
+      map: shoulderMaps.map,
+      normalMap: shoulderMaps.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: shoulderMaps.roughnessMap,
+      roughness: 1.0,
       metalness: 0.02,
       polygonOffset: true,
       polygonOffsetFactor: -2,
@@ -745,18 +1185,19 @@ export class LandingWorld {
     const shoulder = new THREE.Mesh(shoulderGeo, shoulderMat);
     shoulder.position.set(0, 0.016, centerZ);
     shoulder.receiveShadow = true;
+    this.shoulderMat = shoulderMat;
     this.scene.add(shoulder);
 
-    // Main weathered asphalt runway surface with bump + roughness maps
-    const asphaltMaps = createAsphaltMaps();
+    // Main weathered asphalt runway surface with true Sobel PBR normal + roughness maps
+    const asphaltMaps = createAsphaltPbrMaps(512, [3, 130]);
     const rwyGeo = new THREE.PlaneGeometry(width, length);
     rwyGeo.rotateX(-Math.PI / 2);
     const rwyMat = new THREE.MeshStandardMaterial({
       map: asphaltMaps.map,
-      bumpMap: asphaltMaps.bumpMap,
-      bumpScale: 0.06,
+      normalMap: asphaltMaps.normalMap,
+      normalScale: new THREE.Vector2(1.15, 1.15),
       roughnessMap: asphaltMaps.roughnessMap,
-      roughness: 0.88,
+      roughness: 1.0,
       metalness: 0.04,
       polygonOffset: true,
       polygonOffsetFactor: -3,
@@ -765,17 +1206,23 @@ export class LandingWorld {
     const runway = new THREE.Mesh(rwyGeo, rwyMat);
     runway.position.set(0, 0.026, centerZ);
     runway.receiveShadow = true;
+    this.rwyMat = rwyMat;
     this.scene.add(runway);
 
-    // Lighter concrete touchdown threshold aprons at both ends
+    // Concrete touchdown threshold aprons with grooved slab normal + roughness maps
+    const concreteMaps = createConcretePbrMaps(256, [6, 4]);
     const concreteMat = new THREE.MeshStandardMaterial({
-      color: 0x62676f,
-      roughness: 0.86,
+      map: concreteMaps.map,
+      normalMap: concreteMaps.normalMap,
+      normalScale: new THREE.Vector2(1.0, 1.0),
+      roughnessMap: concreteMaps.roughnessMap,
+      roughness: 1.0,
       metalness: 0.02,
       polygonOffset: true,
       polygonOffsetFactor: -4,
       polygonOffsetUnits: -4
     });
+    this.concreteMat = concreteMat;
     for (const tz of [-16, -2984]) {
       const apron = new THREE.Mesh(new THREE.PlaneGeometry(width - 1, 32).rotateX(-Math.PI / 2), concreteMat);
       apron.position.set(0, 0.029, tz);
@@ -804,10 +1251,13 @@ export class LandingWorld {
     chev18.receiveShadow = true;
     this.scene.add(chev18);
 
-    // Shared crisp white paint material
+    // Shared crisp white paint material inheriting subtle asphalt normal & roughness texture
     const paintMat = new THREE.MeshStandardMaterial({
       color: 0xf1f3f6,
-      roughness: 0.74,
+      normalMap: asphaltMaps.normalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughnessMap: asphaltMaps.roughnessMap,
+      roughness: 0.9,
       metalness: 0.0,
       polygonOffset: true,
       polygonOffsetFactor: -6,
@@ -927,6 +1377,7 @@ export class LandingWorld {
     sp.position.set(x, y, z);
     sp.scale.setScalar(scale);
     this.scene.add(sp);
+    this.haloEntries.push({ sprite: sp, baseScale: scale });
     return sp;
   }
 
@@ -1046,7 +1497,40 @@ export class LandingWorld {
     }
   }
 
-  update(dt, aircraftPos) {
+  update(dt, aircraftPos, cameraPos = aircraftPos) {
+    this.skyTime += dt;
+    if (this.skyUniforms) {
+      this.skyUniforms.uTime.value = this.skyTime;
+    }
+
+    // Animate wind-slanted rain streaks wrapping around the active camera
+    if (this.rainLines && this.rainLines.visible && cameraPos) {
+      const posArr = this.rainPositions;
+      const cx = cameraPos.x;
+      const cy = cameraPos.y;
+      const cz = cameraPos.z;
+      const fall = 38 * dt;
+      for (let i = 0; i < posArr.length; i += 6) {
+        let x = posArr[i] - 5.5 * dt;
+        let y = posArr[i + 1] - fall;
+        let z = posArr[i + 2] - 7.5 * dt;
+
+        if (y < cy - 30 || y < 0) y += 72;
+        if (x < cx - 70) x += 140;
+        else if (x > cx + 70) x -= 140;
+        if (z < cz - 70) z += 140;
+        else if (z > cz + 70) z -= 140;
+
+        posArr[i] = x;
+        posArr[i + 1] = y;
+        posArr[i + 2] = z;
+        posArr[i + 3] = x - 0.45;
+        posArr[i + 4] = y - 2.8;
+        posArr[i + 5] = z - 0.65;
+      }
+      this.rainLines.geometry.attributes.position.needsUpdate = true;
+    }
+
     // Keep crisp sun shadow frustum centered around the Boeing
     this.sun.position.set(
       aircraftPos.x + this.sunOffset.x,

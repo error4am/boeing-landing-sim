@@ -106,7 +106,30 @@ export class LandingAudio {
     this.rollGain.connect(this.master);
     rollSrc.start();
 
+    // Soft filtered rain patter ambient loop
+    const rainSrc = this.ctx.createBufferSource();
+    rainSrc.buffer = buffer;
+    rainSrc.loop = true;
+    const rainFilter = this.ctx.createBiquadFilter();
+    rainFilter.type = 'bandpass';
+    rainFilter.frequency.value = 1850;
+    rainFilter.Q.value = 0.55;
+    this.rainGain = this.ctx.createGain();
+    this.rainGain.gain.value = 0;
+    rainSrc.connect(rainFilter);
+    rainFilter.connect(this.rainGain);
+    this.rainGain.connect(this.master);
+    rainSrc.start();
+    this.rainActive = false;
+
     this.started = true;
+  }
+
+  setRainActive(active) {
+    this.rainActive = Boolean(active);
+    if (this.rainGain && this.ctx) {
+      this.rainGain.gain.setTargetAtTime(this.rainActive ? 0.14 : 0, this.ctx.currentTime, 0.25);
+    }
   }
 
   resetCallouts() {
@@ -246,6 +269,10 @@ export class LandingAudio {
     const revBoost = hud.reverseActive ? 0.3 : 0;
     this.noiseFilter.frequency.setTargetAtTime(280 + n1Norm * 460 + airRatio * 260, t, 0.1);
     this.noiseGain.gain.setTargetAtTime((0.038 + n1Norm * 0.12 + airRatio * 0.085 + revBoost) * atten, t, 0.08);
+
+    if (this.rainGain) {
+      this.rainGain.gain.setTargetAtTime(this.rainActive ? 0.14 : 0, t, 0.2);
+    }
 
     const rollVol = hud.onGround ? Math.min(0.34, (hud.gsKts / 140) * 0.3) * atten : 0;
     this.rollGain.gain.setTargetAtTime(rollVol, t, 0.06);

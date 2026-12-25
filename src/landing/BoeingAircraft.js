@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+  heightCanvasToNormalTexture,
+  createAirframePanelMaps,
+  createTireTreadMaps
+} from './PbrMaps.js';
 
 /**
  * Exact tricycle landing gear contact points in aircraft local frame
@@ -16,32 +21,54 @@ export const GEAR_GEOMETRY = {
   mainWheelRadius: 0.56
 };
 
+// Exact lofted fuselage cross-section stations: [z, rx, ry, yOffset]
+const FUSELAGE_STATIONS = [
+  [-18.2, 0.04, 0.04, -0.26],
+  [-18.0, 0.32, 0.30, -0.24],
+  [-17.6, 0.68, 0.62, -0.20],
+  [-16.9, 1.06, 0.96, -0.15],
+  [-16.0, 1.38, 1.26, -0.09],
+  [-15.1, 1.62, 1.56, -0.03], // cockpit windshield brow transition
+  [-14.2, 1.78, 1.84, 0.0],
+  [-12.8, 1.88, 2.00, 0.0],
+  [-8.0, 1.88, 2.01, 0.0],
+  [0.0, 1.88, 2.01, 0.0],
+  [8.2, 1.88, 2.01, 0.0],
+  [10.8, 1.84, 1.94, 0.05],
+  [13.2, 1.62, 1.68, 0.18],
+  [15.4, 1.26, 1.34, 0.38],
+  [17.4, 0.78, 0.88, 0.60],
+  [18.8, 0.40, 0.46, 0.74],
+  [19.5, 0.22, 0.24, 0.80]
+];
+
+function sampleFuselagePoint(z, theta, outset = 0.04) {
+  let i = 0;
+  while (i < FUSELAGE_STATIONS.length - 2 && z > FUSELAGE_STATIONS[i + 1][0]) i++;
+  const a = FUSELAGE_STATIONS[i];
+  const b = FUSELAGE_STATIONS[i + 1];
+  const t = Math.max(0, Math.min(1, (z - a[0]) / (b[0] - a[0])));
+  const rx = a[1] + (b[1] - a[1]) * t;
+  const ry = a[2] + (b[2] - a[2]) * t;
+  const yOff = a[3] + (b[3] - a[3]) * t;
+
+  const sinT = Math.sin(theta);
+  const cosT = Math.cos(theta);
+  const px = sinT * rx;
+  const py = cosT * ry + yOff;
+  const nx = sinT / Math.max(0.1, rx);
+  const ny = cosT / Math.max(0.1, ry);
+  const nLen = Math.hypot(nx, ny) || 1;
+  return new THREE.Vector3(px + (nx / nLen) * outset, py + (ny / nLen) * outset, z);
+}
+
 /**
  * Builds a single continuous sculpted Boeing 737-800 lofted fuselage from
  * radome tip (z = -18.2) to APU exhaust (z = +19.5) with explicit clean UVs
  * (u = length 0..1, v = circumference 0..1 with v = 0.25/0.75 on left/right sides).
  */
 function createLoftedFuselageGeometry() {
-  // Stations: [z, rx, ry, yOffset]
-  const stations = [
-    [-18.2, 0.04, 0.04, -0.26],
-    [-18.0, 0.32, 0.30, -0.24],
-    [-17.6, 0.68, 0.62, -0.20],
-    [-16.9, 1.06, 0.96, -0.15],
-    [-16.0, 1.38, 1.26, -0.09],
-    [-15.1, 1.62, 1.56, -0.03], // cockpit windshield brow transition
-    [-14.2, 1.78, 1.84, 0.0],
-    [-12.8, 1.88, 2.00, 0.0],
-    [-8.0, 1.88, 2.01, 0.0],
-    [0.0, 1.88, 2.01, 0.0],
-    [8.2, 1.88, 2.01, 0.0],
-    [10.8, 1.84, 1.94, 0.05],
-    [13.2, 1.62, 1.68, 0.18],
-    [15.4, 1.26, 1.34, 0.38],
-    [17.4, 0.78, 0.88, 0.60],
-    [18.8, 0.40, 0.46, 0.74],
-    [19.5, 0.22, 0.24, 0.80]
-  ];
+  const stations = FUSELAGE_STATIONS;
 
   const radialSegs = 40;
   const positions = [];
@@ -192,19 +219,24 @@ function createFuselageMaps() {
   const dCanvas = document.createElement('canvas');
   const bCanvas = document.createElement('canvas');
   const rCanvas = document.createElement('canvas');
-  dCanvas.width = bCanvas.width = rCanvas.width = w;
-  dCanvas.height = bCanvas.height = rCanvas.height = h;
+  const eCanvas = document.createElement('canvas');
+  dCanvas.width = bCanvas.width = rCanvas.width = eCanvas.width = w;
+  dCanvas.height = bCanvas.height = rCanvas.height = eCanvas.height = h;
 
   const ctx = dCanvas.getContext('2d');
   const bCtx = bCanvas.getContext('2d');
   const rCtx = rCanvas.getContext('2d');
+  const eCtx = eCanvas.getContext('2d');
+  eCtx.fillStyle = '#000000';
+  eCtx.fillRect(0, 0, w, h);
 
-  // Gloss white upper fuselage
+  // Calibrated roughness values (used with roughness: 1.0 on MeshPhysicalMaterial):
+  // Clearcoat white ~0.20, metallic belly ~0.38, window glass ~0.06, panel seams ~0.58
   ctx.fillStyle = '#f4f7fb';
   ctx.fillRect(0, 0, w, h);
-  bCtx.fillStyle = '#808080';
+  bCtx.fillStyle = '#909090';
   bCtx.fillRect(0, 0, w, h);
-  rCtx.fillStyle = '#383838'; // glossy clearcoat white paint
+  rCtx.fillStyle = '#333333';
   rCtx.fillRect(0, 0, w, h);
 
   // Realistic cool metallic grey lower belly centered at y = 0.5 * h
@@ -214,14 +246,16 @@ function createFuselageMaps() {
   bellyGrad.addColorStop(1.0, '#d5dde7');
   ctx.fillStyle = bellyGrad;
   ctx.fillRect(0, h * 0.36, w, h * 0.28);
-  rCtx.fillStyle = '#585858';
+  rCtx.fillStyle = '#626262';
   rCtx.fillRect(0, h * 0.36, w, h * 0.28);
 
-  // Subtle panel seams & rivet lines
-  ctx.strokeStyle = 'rgba(100, 116, 139, 0.16)';
+  // Recessed panel seams, rivet dots & seam roughness lines
+  ctx.strokeStyle = 'rgba(100, 116, 139, 0.18)';
   ctx.lineWidth = 2;
-  bCtx.strokeStyle = 'rgba(60, 60, 60, 0.45)';
-  bCtx.lineWidth = 2;
+  bCtx.strokeStyle = '#3c3c3c';
+  bCtx.lineWidth = 2.5;
+  rCtx.strokeStyle = '#949494';
+  rCtx.lineWidth = 2.5;
   for (let x = 140; x < w - 120; x += 96) {
     ctx.beginPath();
     ctx.moveTo(x, 0);
@@ -231,6 +265,17 @@ function createFuselageMaps() {
     bCtx.moveTo(x, 0);
     bCtx.lineTo(x, h);
     bCtx.stroke();
+    rCtx.beginPath();
+    rCtx.moveTo(x, 0);
+    rCtx.lineTo(x, h);
+    rCtx.stroke();
+
+    // Subtle rivet rows flanking vertical fuselage frames
+    bCtx.fillStyle = '#484848';
+    for (let ry = 16; ry < h; ry += 24) {
+      bCtx.fillRect(x + 5, ry, 2, 2);
+      bCtx.fillRect(x - 7, ry, 2, 2);
+    }
   }
 
   // Draw crisp symmetrical details on BOTH left (y≈0.75*h) and right (y≈0.25*h) sides
@@ -262,34 +307,56 @@ function createFuselageMaps() {
       ctx.beginPath();
       ctx.roundRect(wx, wy - 11, 14, 22, 6);
       ctx.fill();
-      bCtx.fillStyle = '#505050';
+      bCtx.fillStyle = '#282828';
       bCtx.beginPath();
       bCtx.roundRect(wx, wy - 11, 14, 22, 6);
       bCtx.fill();
-      rCtx.fillStyle = '#141414';
+      rCtx.fillStyle = '#101010';
       rCtx.beginPath();
       rCtx.roundRect(wx, wy - 11, 14, 22, 6);
       rCtx.fill();
+      // Warm amber cabin window glow for Night mode
+      eCtx.fillStyle = (i * 7) % 11 === 0 ? '#554422' : '#ffdf9e';
+      eCtx.beginPath();
+      eCtx.roundRect(wx + 1, wy - 10, 12, 20, 5);
+      eCtx.fill();
     }
 
-    // Forward & aft passenger entry doors
+    // Forward & aft passenger entry doors with recessed normal seams
     for (const dx of [318, 1745]) {
       const dy = centerY - towardBelly * 42;
+      const topY = Math.min(dy, dy + towardBelly * 92);
       ctx.strokeStyle = 'rgba(30, 41, 59, 0.65)';
       ctx.lineWidth = 3;
       ctx.beginPath();
-      ctx.roundRect(dx, Math.min(dy, dy + towardBelly * 92), 34, 92, 6);
+      ctx.roundRect(dx, topY, 34, 92, 6);
       ctx.stroke();
+      bCtx.strokeStyle = '#2a2a2a';
+      bCtx.lineWidth = 4;
+      bCtx.beginPath();
+      bCtx.roundRect(dx, topY, 34, 92, 6);
+      bCtx.stroke();
+      rCtx.strokeStyle = '#999999';
+      rCtx.lineWidth = 3;
+      rCtx.beginPath();
+      rCtx.roundRect(dx, topY, 34, 92, 6);
+      rCtx.stroke();
       ctx.fillStyle = '#172335';
       ctx.fillRect(dx + 12, centerY - towardBelly * 16, 10, 15);
+      eCtx.fillStyle = '#ffd58a';
+      eCtx.fillRect(dx + 12, centerY - towardBelly * 16, 10, 15);
     }
 
     // Overwing emergency exit outlines
     for (const ex of [915, 954]) {
       const ey = centerY - towardBelly * 32;
+      const topY = Math.min(ey, ey + towardBelly * 62);
       ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
       ctx.lineWidth = 2.5;
-      ctx.strokeRect(ex, Math.min(ey, ey + towardBelly * 62), 28, 62);
+      ctx.strokeRect(ex, topY, 28, 62);
+      bCtx.strokeStyle = '#323232';
+      bCtx.lineWidth = 3;
+      bCtx.strokeRect(ex, topY, 28, 62);
     }
 
     // Forward & aft cargo bay doors on lower belly side
@@ -298,6 +365,9 @@ function createFuselageMaps() {
       ctx.strokeStyle = 'rgba(51, 65, 85, 0.5)';
       ctx.lineWidth = 2.5;
       ctx.strokeRect(cx, cy - 18, 72, 36);
+      bCtx.strokeStyle = '#323232';
+      bCtx.lineWidth = 3;
+      bCtx.strokeRect(cx, cy - 18, 72, 36);
     }
 
     // Crisp Boeing 737-800 title (oriented upright left-to-right on BOTH sides)
@@ -334,8 +404,9 @@ function createFuselageMaps() {
   };
   return {
     map: wrap(dCanvas, true),
-    bumpMap: wrap(bCanvas, false),
-    roughnessMap: wrap(rCanvas, false)
+    normalMap: heightCanvasToNormalTexture(bCanvas, { strength: 2.2, wrap: false }),
+    roughnessMap: wrap(rCanvas, false),
+    emissiveMap: wrap(eCanvas, true)
   };
 }
 
@@ -408,17 +479,26 @@ export class BoeingAircraft {
 
     this.glowTex = createLightGlowTexture();
 
+    const panelMaps = createAirframePanelMaps(512, [2, 2]);
+    const tireMaps = createTireTreadMaps(256);
+
     this.materials = {
       white: new THREE.MeshPhysicalMaterial({
         color: 0xf4f7fb,
-        roughness: 0.24,
+        normalMap: panelMaps.normalMap,
+        normalScale: new THREE.Vector2(0.42, 0.42),
+        roughnessMap: panelMaps.roughnessMap,
+        roughness: 0.72,
         metalness: 0.08,
         clearcoat: 0.85,
         clearcoatRoughness: 0.14
       }),
       boeingBlue: new THREE.MeshPhysicalMaterial({
         color: 0x0c438a,
-        roughness: 0.22,
+        normalMap: panelMaps.normalMap,
+        normalScale: new THREE.Vector2(0.48, 0.48),
+        roughnessMap: panelMaps.roughnessMap,
+        roughness: 0.68,
         metalness: 0.18,
         clearcoat: 0.9,
         clearcoatRoughness: 0.12
@@ -431,14 +511,20 @@ export class BoeingAircraft {
       }),
       wingGrey: new THREE.MeshPhysicalMaterial({
         color: 0xd0d7e0,
-        roughness: 0.36,
+        normalMap: panelMaps.normalMap,
+        normalScale: new THREE.Vector2(0.75, 0.75),
+        roughnessMap: panelMaps.roughnessMap,
+        roughness: 1.0,
         metalness: 0.22,
         clearcoat: 0.4,
         clearcoatRoughness: 0.28
       }),
       spoilerGrey: new THREE.MeshStandardMaterial({
         color: 0xc5cdd7,
-        roughness: 0.4,
+        normalMap: panelMaps.normalMap,
+        normalScale: new THREE.Vector2(0.6, 0.6),
+        roughnessMap: panelMaps.roughnessMap,
+        roughness: 1.0,
         metalness: 0.24
       }),
       wellDark: new THREE.MeshStandardMaterial({
@@ -463,7 +549,10 @@ export class BoeingAircraft {
       }),
       tire: new THREE.MeshStandardMaterial({
         color: 0x17191d,
-        roughness: 0.92,
+        normalMap: tireMaps.normalMap,
+        normalScale: new THREE.Vector2(1.2, 1.2),
+        roughnessMap: tireMaps.roughnessMap,
+        roughness: 1.0,
         metalness: 0.04
       }),
       glass: new THREE.MeshPhysicalMaterial({
@@ -486,6 +575,10 @@ export class BoeingAircraft {
     this.tireMeshes = [];
     this.strobeSprites = [];
     this.beaconSprites = [];
+    this.landingBeams = [];
+    this.landingSpot = null;
+    this.fuselageMat = null;
+    this.envMode = 'golden';
     this.lightTimer = 0;
     this.fanAngle = 0;
     this.wheelAngle = 0;
@@ -524,34 +617,40 @@ export class BoeingAircraft {
     const maps = createFuselageMaps();
     const bodyMat = new THREE.MeshPhysicalMaterial({
       map: maps.map,
-      bumpMap: maps.bumpMap,
-      bumpScale: 0.02,
+      normalMap: maps.normalMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
       roughnessMap: maps.roughnessMap,
-      roughness: 0.45,
-      metalness: 0.1,
+      roughness: 1.0,
+      metalness: 0.12,
       clearcoat: 0.82,
-      clearcoatRoughness: 0.14
+      clearcoatRoughness: 0.14,
+      emissive: new THREE.Color(0xffdfa0),
+      emissiveMap: maps.emissiveMap,
+      emissiveIntensity: 0.0
     });
+    this.fuselageMat = bodyMat;
 
     const fuseGeo = createLoftedFuselageGeometry();
     const fuselage = new THREE.Mesh(fuseGeo, bodyMat);
     this.root.add(fuselage);
 
-    // Sculpted recessed 6-pane Boeing cockpit windshield proud of lofted nose skin
+    // Iconic 6-pane Boeing 737 wraparound cockpit windshield computed directly on
+    // the exact lofted nose ellipse surface so every pane hugs the fuselage cleanly.
     const paneDefs = [
-      { x: 0.36, y: 0.94, z: -15.66, ry: -0.22, rx: -0.52, w: 0.66, h: 0.46 },
-      { x: -0.36, y: 0.94, z: -15.66, ry: 0.22, rx: -0.52, w: 0.66, h: 0.46 },
-      { x: 0.96, y: 0.86, z: -15.18, ry: -0.82, rx: -0.36, w: 0.62, h: 0.44 },
-      { x: -0.96, y: 0.86, z: -15.18, ry: 0.82, rx: -0.36, w: 0.62, h: 0.44 },
-      { x: 1.38, y: 0.78, z: -14.52, ry: -1.24, rx: -0.22, w: 0.52, h: 0.42 },
-      { x: -1.38, y: 0.78, z: -14.52, ry: 1.24, rx: -0.22, w: 0.52, h: 0.42 }
+      { z: -15.42, theta: 0.24, w: 0.66, h: 0.46, pitchBias: -0.34 },
+      { z: -15.42, theta: -0.24, w: 0.66, h: 0.46, pitchBias: -0.34 },
+      { z: -14.96, theta: 0.66, w: 0.60, h: 0.42, pitchBias: -0.22 },
+      { z: -14.96, theta: -0.66, w: 0.60, h: 0.42, pitchBias: -0.22 },
+      { z: -14.34, theta: 0.98, w: 0.56, h: 0.40, pitchBias: -0.10 },
+      { z: -14.34, theta: -0.98, w: 0.56, h: 0.40, pitchBias: -0.10 }
     ];
     for (const p of paneDefs) {
-      const m = new THREE.Mesh(new THREE.BoxGeometry(p.w, p.h, 0.1), this.materials.glass);
-      m.position.set(p.x, p.y, p.z);
-      m.rotation.order = 'YXZ';
-      m.rotation.y = p.ry;
-      m.rotation.x = p.rx;
+      const pos = sampleFuselagePoint(p.z, p.theta, 0.045);
+      const center = new THREE.Vector3(0, 0.25, p.z + 1.4);
+      const m = new THREE.Mesh(new THREE.BoxGeometry(p.w, p.h, 0.08), this.materials.glass);
+      m.position.copy(pos);
+      m.lookAt(pos.clone().add(pos.clone().sub(center).normalize()));
+      m.rotateX(p.pitchBias * 0.22);
       this.root.add(m);
     }
 
@@ -593,9 +692,82 @@ export class BoeingAircraft {
     this.beaconSprites.push(this._addHalo(this.root, 0, 2.22, -2.5, 0xff2222, 3.0));
     this.beaconSprites.push(this._addHalo(this.root, 0, -2.18, 0.5, 0xff2222, 2.6));
 
-    // Wing-root landing light halos
+    // Wing-root landing light halos + soft gradient volumetric-style landing beams for Night/Rain
+    const beamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uColor: { value: new THREE.Color(0xfff4d4) },
+        uStrength: { value: 0.22 }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vNormalV;
+        varying vec3 vViewDir;
+        void main() {
+          vUv = uv;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vNormalV = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mv.xyz);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform float uStrength;
+        varying vec2 vUv;
+        varying vec3 vNormalV;
+        varying vec3 vViewDir;
+        void main() {
+          // vUv.y = 1 near lamp apex, 0 at far open cone end -> smooth fadeout with NO hard cap!
+          float distFade = pow(clamp(vUv.y, 0.0, 1.0), 2.1);
+          float edgeFade = pow(abs(dot(vNormalV, vViewDir)), 1.35);
+          float alpha = distFade * edgeFade * uStrength;
+          gl_FragColor = vec4(uColor, alpha);
+        }
+      `
+    });
+    const addBeam = (x, y, z, len, radius) => {
+      const geo = new THREE.ConeGeometry(radius, len, 18, 1, true);
+      geo.translate(0, -len / 2, 0);
+      geo.rotateX(Math.PI / 2 - 0.1);
+      const beam = new THREE.Mesh(geo, beamMat);
+      beam.position.set(x, y, z);
+      beam.visible = false;
+      beam.userData.noShadow = true;
+      this.root.add(beam);
+      this.landingBeams.push(beam);
+    };
     for (const side of [-1, 1]) {
       this._addHalo(this.root, side * 2.25, -1.05, -4.4, 0xfff8e2, 2.8);
+      addBeam(side * 2.25, -1.05, -4.4, 48, 5.4);
+    }
+    addBeam(0, -2.15, -14.4, 58, 6.2);
+
+    // Real runway-illuminating landing spotlight attached to the nose
+    const spot = new THREE.SpotLight(0xfff4d6, 0, 260, 0.44, 0.55, 1.35);
+    spot.position.set(0, -1.8, -14.8);
+    spot.target.position.set(0, -8.0, -78.0);
+    this.root.add(spot);
+    this.root.add(spot.target);
+    this.landingSpot = spot;
+  }
+
+  setEnvironmentMode(envId) {
+    this.envMode = envId;
+    const isNight = envId === 'night';
+    const isRain = envId === 'rain';
+    if (this.fuselageMat) {
+      this.fuselageMat.emissiveIntensity = isNight ? 1.55 : isRain ? 0.35 : 0.0;
+    }
+    const beamsOn = isNight || isRain;
+    for (const b of this.landingBeams) {
+      b.visible = beamsOn;
+    }
+    if (this.landingSpot) {
+      this.landingSpot.intensity = isNight ? 42 : isRain ? 18 : 0;
     }
   }
 
@@ -1079,11 +1251,20 @@ export class BoeingAircraft {
       sleeve.position.z = 1.42 + state.reverseRatio * 0.64;
     }
 
-    // Subtle ground spray/dust kickup under reverse thrust
-    if (state.reverseRatio > 0.45 && state.onGround && state.groundSpeedMps > 20 && Math.random() < 0.35) {
-      const dustPos = new THREE.Vector3(0, -2.5, -2.0).applyQuaternion(state.quaternion).add(state.position);
-      dustPos.y = Math.max(0.2, dustPos.y);
-      this.spawnTireSmoke(dustPos, 1);
+    // Subtle ground spray/dust kickup under reverse thrust OR wet runway tire water spray
+    if (state.onGround && state.groundSpeedMps > 16) {
+      if (state.reverseRatio > 0.45 && Math.random() < 0.38) {
+        const dustPos = new THREE.Vector3(0, -2.5, -2.0).applyQuaternion(state.quaternion).add(state.position);
+        dustPos.y = Math.max(0.2, dustPos.y);
+        this.spawnTireSmoke(dustPos, 1);
+      }
+      if (this.envMode === 'rain' && Math.random() < 0.65) {
+        for (const side of [-3.1, 3.1]) {
+          const sprayPos = new THREE.Vector3(side, -3.1, 2.6).applyQuaternion(state.quaternion).add(state.position);
+          sprayPos.y = Math.max(0.25, sprayPos.y);
+          this.spawnTireSmoke(sprayPos, 1);
+        }
+      }
     }
 
     // Fowler trailing-edge flaps

@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { GEAR_GEOMETRY } from './BoeingAircraft.js';
 import { RUNWAY, getTerrainHeight } from './World.js';
+import { createNoise } from './ProceduralNoise.js';
+
+const windNoise = createNoise(737);
 
 const MPS_TO_KTS = 1.94384449;
 const M_TO_FT = 3.2808399;
@@ -114,6 +117,10 @@ export class BoeingPhysics {
     // Touchdown & rollout grading
     this.hasTouchedDown = false;
     this.noseHasTouched = false;
+    this.bounceCount = 0;
+    this.airborneAfterTouchSec = 0;
+    this.isWetRunway = false;
+    this.goAroundActive = false;
     this.touchdownRecord = null;
     this.rolloutComplete = false;
     this.crashed = false;
@@ -165,6 +172,10 @@ export class BoeingPhysics {
 
   get approachPreset() {
     return APPROACH_PRESETS.find((p) => p.id === this.approachPresetId) || APPROACH_PRESETS[1];
+  }
+
+  setWetRunway(wet) {
+    this.isWetRunway = Boolean(wet);
   }
 
   adjustTrim(delta) {
@@ -221,6 +232,9 @@ export class BoeingPhysics {
 
     this.hasTouchedDown = false;
     this.noseHasTouched = false;
+    this.bounceCount = 0;
+    this.airborneAfterTouchSec = 0;
+    this.goAroundActive = false;
     this.touchdownRecord = null;
     this.rolloutComplete = false;
     this.crashed = false;
@@ -262,17 +276,17 @@ export class BoeingPhysics {
     const agl = Math.max(0, this.altitudeAglM);
     // Realistic surface friction shear tapering below 120 m AGL
     const shear = 0.45 + 0.55 * Math.min(1, agl / 120);
-    const gust =
-      p.gustKts *
-      (Math.sin(this.simTime * 0.65) * 0.6 + Math.sin(this.simTime * 1.9 + 1.2) * 0.4);
+    // Organic non-repeating 1D FBM wind gusts
+    const gust = p.gustKts * windNoise.fbm1D(this.simTime * 0.24, 3) * 1.45;
     const speedMps = ((p.speedKts + gust) / MPS_TO_KTS) * shear;
-    // Wind blowing FROM fromDeg toward opposite direction
-    const toRad = ((p.fromDeg + 180) * Math.PI) / 180;
+    // Slight organic heading wander on gusty crosswinds
+    const dirWanderDeg = windNoise.fbm1D(this.simTime * 0.11 + 19.4, 2) * (p.turb * 28);
+    const toRad = ((p.fromDeg + dirWanderDeg + 180) * Math.PI) / 180;
     const vx = Math.sin(toRad) * speedMps;
     const vz = -Math.cos(toRad) * speedMps;
-    // Gentle vertical thermal/turbulence wave when airborne
+    // Smooth non-periodic vertical thermal eddies when airborne
     const vy = !this.onGround
-      ? (Math.sin(this.simTime * 1.3) * 0.5 + Math.cos(this.simTime * 2.4) * 0.5) * p.turb * 0.85
+      ? windNoise.fbm1D(this.simTime * 0.32 + 41.2, 3) * p.turb * 1.45
       : 0;
     this.windVec.set(vx, vy, vz);
   }
@@ -354,7 +368,20 @@ export class BoeingPhysics {
 
     this._updateTelemetry();
 
+    // Track bounce count & Go-Around (TOGA) climbout detection
     if (this.hasTouchedDown && !this.crashed && !this.rolloutComplete) {
+      if (!this.onGround && this.altitudeAglM > 0.45) {
+        this.airborneAfterTouchSec += dt;
+      } else if (this.onGround && this.airborneAfterTouchSec > 0.22) {
+        this.bounceCount++;
+        this.airborneAfterTouchSec = 0;
+        if (this.touchdownRecord) {
+          this.touchdownRecord.bounceCount = this.bounceCount;
+        }
+      } else if (this.onGround) {
+        this.airborneAfterTouchSec = 0;
+      }
+
       if (this.onGround && this.groundSpeedMps < 0.8 && this.throttle < 0.1) {
         this.stoppedTimer += dt;
         if (this.stoppedTimer > 0.65) {
@@ -364,11 +391,32 @@ export class BoeingPhysics {
               0,
               Math.round(this.touchdownRecord.touchdownZ - this.position.z)
             );
+            this.touchdownRecord.stopX = Number(this.position.x.toFixed(1));
+            this.touchdownRecord.stopZ = Number(this.position.z.toFixed(1));
           }
         }
       } else {
         this.stoppedTimer = 0;
       }
+    }
+
+    // TOGA Go-Around detection: high thrust + positive climb below 450 FT AGL
+    if (
+      !this.onGround &&
+      !this.crashed &&
+      this.throttle >= 0.88 &&
+      this.verticalSpeedMps * MPS_TO_FPM > 350 &&
+      this.altitudeAglM * M_TO_FT < 450
+    ) {
+      this.goAroundActive = true;
+      if (this.hasTouchedDown && this.altitudeAglM > 18) {
+        this.hasTouchedDown = false;
+        this.noseHasTouched = false;
+        this.bounceCount = 0;
+        this.airborneAfterTouchSec = 0;
+      }
+    } else if (this.throttle < 0.72 || this.onGround || this.altitudeAglM * M_TO_FT > 520) {
+      this.goAroundActive = false;
     }
   }
 
@@ -485,8 +533,8 @@ export class BoeingPhysics {
       const pitchDamp = -this.angularVelocity.x * 6.0e6 * (0.4 + 0.6 * airAuth);
       const gentleTurb =
         this.windPreset.turb *
-        Math.sin(this.simTime * 1.7 + 0.4) *
-        0.045e6 *
+        windNoise.fbm1D(this.simTime * 0.45 + 7.3, 3) *
+        0.075e6 *
         airAuth;
       T.x += pitchControl + pitchStab + stallNoseDown + pitchDamp + gentleTurb;
 
@@ -495,8 +543,8 @@ export class BoeingPhysics {
       const rollDamp = -this.angularVelocity.z * 4.8e6 * (0.35 + 0.65 * airAuth);
       const rollTurb =
         this.windPreset.turb *
-        Math.sin(this.simTime * 2.1 + 1.9) *
-        0.055e6 *
+        windNoise.fbm1D(this.simTime * 0.52 + 29.7, 3) *
+        0.09e6 *
         airAuth;
       T.z += rollControl + rollStab + rollDamp + rollTurb;
 
@@ -544,15 +592,17 @@ export class BoeingPhysics {
     const targetSteer = -this.yawInput * 0.42 - this.rollInput * 0.14;
     this.noseSteerRad += (targetSteer - this.noseSteerRad) * Math.min(1, 8.0 * dt);
 
-    const rollFriction = !gearReady ? 0.55 : isOnRunway ? 0.022 : 0.18;
-    const brakeMu = isOnRunway ? 0.42 : 0.24;
+    const rollFriction = !gearReady ? 0.55 : isOnRunway ? (this.isWetRunway ? 0.026 : 0.022) : 0.18;
+    const brakeMu = isOnRunway ? (this.isWetRunway ? 0.25 : 0.42) : 0.24;
 
     for (const def of contactDefs) {
       const rWorld = this._tmpVec.copy(def.local).applyQuaternion(this.quaternion);
       const wpX = this.position.x + rWorld.x;
       const wpY = this.position.y + rWorld.y;
       const wpZ = this.position.z + rWorld.z;
-      const surfY = getTerrainHeight(wpX, wpZ);
+      // Spatial procedural bump undulation when rolling off-runway on meadow grass
+      const grassBump = isOnRunway ? 0 : windNoise.noise2D(wpX * 0.35, wpZ * 0.35) * 0.085;
+      const surfY = getTerrainHeight(wpX, wpZ) + grassBump;
 
       const pen = surfY - wpY;
       if (pen <= 0) continue;
@@ -593,7 +643,7 @@ export class BoeingPhysics {
       const vLatDesired = vFwd * Math.sin(steerFactor);
       const latErr = vLat - vLatDesired;
       if (horizSpeed > 0.05) {
-        const maxLatF = fn * (isOnRunway ? 0.72 : 0.42);
+        const maxLatF = fn * (isOnRunway ? (this.isWetRunway ? 0.52 : 0.72) : 0.42);
         fLat = -Math.max(-maxLatF, Math.min(maxLatF, latErr * 42000));
       }
 
@@ -735,6 +785,25 @@ export class BoeingPhysics {
       subtitle = 'Hard landing — maintenance inspection required.';
     }
 
+    const aimErrorM = thresholdDistM - 300;
+    let tdzLabel = 'IN ZONE';
+    if (thresholdDistM < 0) tdzLabel = 'SHORT';
+    else if (thresholdDistM < 150) tdzLabel = 'EARLY';
+    else if (thresholdDistM <= 520) tdzLabel = 'IN ZONE';
+    else if (thresholdDistM <= 850) tdzLabel = 'LONG';
+    else tdzLabel = 'VERY LONG';
+
+    let score = 0;
+    if (!this.crashed) {
+      const sinkPts = Math.max(0, Math.min(40, 40 - Math.max(0, sinkFpm - 60) * 0.08));
+      const clPts = Math.max(0, Math.min(25, 25 - Math.abs(centerlineOffsetM) * 1.4));
+      const tdzPts = Math.max(0, Math.min(20, 20 - Math.max(0, Math.abs(aimErrorM) - 80) * 0.04));
+      const flareOk = pitchDeg >= 2 && pitchDeg <= 7.5;
+      const pitchPts = flareOk ? 15 : Math.max(0, 15 - Math.min(Math.abs(pitchDeg - 2), Math.abs(pitchDeg - 7.5)) * 3.0);
+      const rwyPenalty = onRunway ? 0 : 35;
+      score = Math.round(Math.max(0, Math.min(100, sinkPts + clPts + tdzPts + pitchPts - rwyPenalty)));
+    }
+
     this.touchdownRecord = {
       grade,
       gradeKey,
@@ -743,11 +812,18 @@ export class BoeingPhysics {
       speedKts,
       centerlineOffsetM,
       thresholdDistM,
+      aimErrorM,
+      tdzLabel,
+      bounceCount: this.bounceCount,
+      score,
       pitchDeg: Number(pitchDeg.toFixed(1)),
       bankDeg: Number(bankDeg.toFixed(1)),
       gearDown,
       onRunway,
+      touchdownX: Number(this.position.x.toFixed(1)),
       touchdownZ: this.position.z,
+      stopX: Number(this.position.x.toFixed(1)),
+      stopZ: this.position.z,
       rolloutDistM: 0
     };
 
@@ -809,6 +885,8 @@ export class BoeingPhysics {
       stallWarning: this.stallWarning,
       sinkRateWarning: this.sinkRateWarning,
       gearWarning: !this.onGround && !this.gearDown && this.altitudeAglM < 120,
+      goAroundActive: this.goAroundActive,
+      isWetRunway: this.isWetRunway,
       hasTouchedDown: this.hasTouchedDown,
       touchdownRecord: this.touchdownRecord,
       rolloutComplete: this.rolloutComplete,

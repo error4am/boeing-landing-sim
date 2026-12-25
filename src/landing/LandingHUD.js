@@ -4,11 +4,12 @@
  * touchdown toast & landing scorecard (with Swap Roles in multiplayer).
  */
 export class LandingHUD {
-  constructor(parent, { onReset, onCycleCamera, onToggleMute, onCycleWind, onToggleRoom, onSwapRoles, onOpenMenu }) {
+  constructor(parent, { onReset, onCycleCamera, onToggleMute, onCycleWind, onCycleEnv, onToggleRoom, onSwapRoles, onOpenMenu }) {
     this.onReset = onReset;
     this.onCycleCamera = onCycleCamera;
     this.onToggleMute = onToggleMute;
     this.onCycleWind = onCycleWind;
+    this.onCycleEnv = onCycleEnv;
     this.onToggleRoom = onToggleRoom;
     this.onSwapRoles = onSwapRoles;
     this.onOpenMenu = onOpenMenu;
@@ -42,6 +43,7 @@ export class LandingHUD {
           <div class="pill compact"><span class="pill-label">BRK</span><span class="pill-value" data-f="brk">OFF</span></div>
           <div class="hud-actions">
             <button type="button" class="hud-btn hud-btn-mp" data-btn="room">2P ROOM</button>
+            <button type="button" class="hud-btn" data-btn="env">GOLDEN<span class="kbd">[L]</span></button>
             <button type="button" class="hud-btn" data-btn="wind">LIGHT<span class="kbd">[U]</span></button>
             <button type="button" class="hud-btn" data-btn="cam">CHASE<span class="kbd">[C]</span></button>
             <button type="button" class="hud-btn" data-btn="mute">SFX<span class="kbd">[M]</span></button>
@@ -72,17 +74,39 @@ export class LandingHUD {
     this.scoreBackdrop = document.createElement('div');
     this.scoreBackdrop.className = 'scorecard-backdrop';
     this.scoreBackdrop.innerHTML = `
-      <div class="scorecard" role="dialog" aria-modal="true" aria-label="Landing scorecard">
+      <div class="scorecard scorecard-wide" role="dialog" aria-modal="true" aria-label="Landing scorecard">
         <div class="scorecard-header">
           <h2 class="scorecard-title" data-s="title">Landing Complete</h2>
-          <span class="grade-badge" data-s="badge">SMOOTH</span>
+          <div class="scorecard-badges">
+            <span class="score-pill" data-s="score">92/100</span>
+            <span class="grade-badge" data-s="badge">SMOOTH</span>
+          </div>
         </div>
         <p class="scorecard-sub" data-s="sub">Safe arrival on Runway 36.</p>
-        <div class="scorecard-grid">
+
+        <div class="rwy-diagram-wrap">
+          <svg class="rwy-diagram" viewBox="0 0 380 68" aria-label="Runway 36 touchdown and rollout diagram">
+            <rect x="10" y="10" width="360" height="48" rx="3" fill="#232830" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
+            <rect x="28" y="12" width="44.4" height="44" fill="rgba(74, 222, 128, 0.2)" />
+            <line x1="12" y1="16" x2="12" y2="52" stroke="#f1f5f9" stroke-width="2" stroke-dasharray="3 2"/>
+            <line x1="46" y1="12" x2="46" y2="56" stroke="#4ade80" stroke-width="1.2" stroke-dasharray="3 3"/>
+            <text x="46" y="66" fill="rgba(218,231,246,0.6)" font-size="7" text-anchor="middle" font-family="monospace">300m AIM</text>
+            <text x="10" y="66" fill="rgba(218,231,246,0.55)" font-size="7" text-anchor="start" font-family="monospace">36</text>
+            <text x="370" y="66" fill="rgba(218,231,246,0.55)" font-size="7" text-anchor="end" font-family="monospace">3000m</text>
+            <line x1="16" y1="34" x2="366" y2="34" stroke="rgba(241,245,249,0.5)" stroke-width="1" stroke-dasharray="6 5"/>
+            <line data-s="rollLine" x1="46" y1="34" x2="160" y2="34" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round"/>
+            <circle data-s="tdDot" cx="46" cy="34" r="4.5" fill="#4ade80" stroke="#0b1320" stroke-width="1.5"/>
+            <circle data-s="stopDot" cx="160" cy="34" r="3.2" fill="#38bdf8" stroke="#0b1320" stroke-width="1.2"/>
+          </svg>
+        </div>
+
+        <div class="scorecard-grid scorecard-grid-3">
           <div class="stat-box"><div class="label">Touchdown V/S</div><div class="val" data-s="sink">-140 FPM</div></div>
           <div class="stat-box"><div class="label">Touchdown Speed</div><div class="val" data-s="spd">136 KT</div></div>
-          <div class="stat-box"><div class="label">Centerline Offset</div><div class="val" data-s="off">1.2 m</div></div>
-          <div class="stat-box"><div class="label">Rollout Distance</div><div class="val" data-s="roll">1,120 m</div></div>
+          <div class="stat-box"><div class="label">Centerline</div><div class="val" data-s="off">1.2 m</div></div>
+          <div class="stat-box"><div class="label">Aim Point / TDZ</div><div class="val" data-s="tdz">IN ZONE</div></div>
+          <div class="stat-box"><div class="label">Flare Pitch / Bank</div><div class="val" data-s="att">+4.2° / 0°</div></div>
+          <div class="stat-box"><div class="label">Bounces / Rollout</div><div class="val" data-s="roll">0 · 1,120 m</div></div>
         </div>
         <div class="scorecard-actions">
           <button type="button" class="scorecard-btn" data-s="retry">Fly Approach Again [R]</button>
@@ -100,6 +124,7 @@ export class LandingHUD {
     this.papiDots = Array.from(this.els.papi.children);
 
     this.btnRoom = this.root.querySelector('[data-btn="room"]');
+    this.btnEnv = this.root.querySelector('[data-btn="env"]');
     this.btnWind = this.root.querySelector('[data-btn="wind"]');
     this.btnCam = this.root.querySelector('[data-btn="cam"]');
     this.btnMute = this.root.querySelector('[data-btn="mute"]');
@@ -112,6 +137,9 @@ export class LandingHUD {
     });
 
     this.btnRoom.addEventListener('click', () => this.onToggleRoom());
+    this.btnEnv.addEventListener('click', () => {
+      if (this.onCycleEnv) this.onCycleEnv();
+    });
     this.btnWind.addEventListener('click', () => this.onCycleWind());
     this.btnCam.addEventListener('click', () => this.onCycleCamera());
     this.btnMute.addEventListener('click', () => this.onToggleMute());
@@ -179,6 +207,10 @@ export class LandingHUD {
       this.btnRoom.classList.remove('connected');
     }
     this.sEls.swap.hidden = !connected;
+  }
+
+  setEnvLabel(envId) {
+    this.btnEnv.innerHTML = `${String(envId || 'golden').toUpperCase()}<span class="kbd">[L]</span>`;
   }
 
   setWindLabel(preset) {
@@ -257,6 +289,9 @@ export class LandingHUD {
     } else if (hud.sinkRateWarning) {
       this.warningEl.textContent = 'SINK RATE';
       this.warningEl.className = 'warning-banner visible caution';
+    } else if (hud.goAroundActive) {
+      this.warningEl.textContent = 'GO AROUND · TOGA';
+      this.warningEl.className = 'warning-banner visible info';
     } else if (hud.reverseActive) {
       this.warningEl.textContent = 'REVERSE THRUST';
       this.warningEl.className = 'warning-banner visible info';
@@ -274,6 +309,7 @@ export class LandingHUD {
     if ((hud.rolloutComplete || hud.crashed) && hud.touchdownRecord) {
       const r = hud.touchdownRecord;
       this.sEls.title.textContent = hud.crashed ? 'Landing Failed' : 'Landing Complete';
+      this.sEls.score.textContent = `${r.score ?? 0}/100`;
       this.sEls.badge.textContent = r.grade;
       this.sEls.badge.className = `grade-badge grade-${r.gradeKey}`;
       this.sEls.sub.textContent = r.subtitle;
@@ -283,7 +319,31 @@ export class LandingHUD {
         r.centerlineOffsetM === 0
           ? '0.0 m'
           : `${Math.abs(r.centerlineOffsetM).toFixed(1)} m ${r.centerlineOffsetM < 0 ? 'L' : 'R'}`;
-      this.sEls.roll.textContent = hud.crashed ? '—' : `${r.rolloutDistM.toLocaleString()} m`;
+      const aimStr = r.aimErrorM >= 0 ? `+${r.aimErrorM}m` : `${r.aimErrorM}m`;
+      this.sEls.tdz.textContent = `${r.tdzLabel || 'IN ZONE'} (${aimStr})`;
+      this.sEls.att.textContent = `${r.pitchDeg >= 0 ? '+' : ''}${r.pitchDeg}° / ${r.bankDeg}°`;
+      this.sEls.roll.textContent = hud.crashed
+        ? `${r.bounceCount || 0} · —`
+        : `${r.bounceCount || 0} · ${r.rolloutDistM.toLocaleString()} m`;
+
+      const mapX = (distM) => 10 + (Math.max(0, Math.min(3000, distM)) / 3000) * 360;
+      const mapY = (offsetM) => 34 + (Math.max(-22, Math.min(22, offsetM)) / 22.5) * 22;
+      const tdX = mapX(r.thresholdDistM ?? 300);
+      const tdY = mapY(r.centerlineOffsetM ?? 0);
+      const stopDist = r.stopZ !== undefined ? -r.stopZ : (r.thresholdDistM ?? 300) + (r.rolloutDistM || 0);
+      const stopX = mapX(stopDist);
+      const stopY = mapY(r.stopX ?? r.centerlineOffsetM ?? 0);
+
+      this.sEls.tdDot.setAttribute('cx', tdX.toFixed(1));
+      this.sEls.tdDot.setAttribute('cy', tdY.toFixed(1));
+      this.sEls.tdDot.setAttribute('fill', r.grade === 'CRASH' ? '#f87171' : r.onRunway ? '#4ade80' : '#fbbf24');
+      this.sEls.stopDot.setAttribute('cx', stopX.toFixed(1));
+      this.sEls.stopDot.setAttribute('cy', stopY.toFixed(1));
+      this.sEls.rollLine.setAttribute('x1', tdX.toFixed(1));
+      this.sEls.rollLine.setAttribute('y1', tdY.toFixed(1));
+      this.sEls.rollLine.setAttribute('x2', stopX.toFixed(1));
+      this.sEls.rollLine.setAttribute('y2', stopY.toFixed(1));
+
       this.sEls.retry.hidden = isSpotter;
       this.sEls.swap.hidden = !mpConnected;
       this.scoreBackdrop.classList.add('visible');
