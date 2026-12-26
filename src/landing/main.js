@@ -10,6 +10,7 @@ import { MultiplayerNet, buildInviteUrl } from './MultiplayerNet.js';
 import { SpotterController } from './SpotterController.js';
 import { SpotterAvatar } from './SpotterAvatar.js';
 import { MultiplayerUI } from './MultiplayerUI.js';
+import { MatchManager } from './MatchManager.js';
 import { GameMenu, saveLandingRecord } from './GameMenu.js';
 
 const app = document.getElementById('app');
@@ -32,6 +33,7 @@ app.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.5, 14500);
+const pipCamera = new THREE.PerspectiveCamera(42, 300 / 176, 0.5, 14500);
 
 const world = new LandingWorld(scene);
 world.buildEnvironmentMap(renderer);
@@ -44,15 +46,32 @@ const spotter = new SpotterController(camera, renderer.domElement);
 const spotterAvatar = new SpotterAvatar(scene);
 const audio = new LandingAudio();
 const net = new MultiplayerNet();
+const match = new MatchManager();
 
 // App & multiplayer state
 let appState = 'menu'; // 'menu' | 'playing' | 'paused'
 let localRole = 'pilot'; // 'pilot' | 'spotter'
-let localBest = null;
-let peerBest = null;
 let planeSendAccum = 0;
 let spotterSendAccum = 0;
+let matchSyncAccum = 0;
 let sentRolloutComplete = false;
+let sentTurnCompleteKey = '';
+let lastTurnKey = '';
+let lastPhase = 'lobby';
+let currentEnvId = 'golden';
+
+// Picture-in-Picture (PiP) state
+const SPOTTER_PIP_MODES = ['TRACK', 'CHASE', 'NOSE'];
+let pipOpen = true;
+let pipModeIdx = 0;
+
+// Reusable scratch vectors (zero per-frame GC allocations)
+const _markerVec = new THREE.Vector3();
+const _pipOffset = new THREE.Vector3();
+const _pipTarget = new THREE.Vector3();
+const _spotterPos = new THREE.Vector3(42, 2, -220);
+let spotterMoving = false;
+let spotterYaw = Math.PI;
 
 // Smoothly interpolated remote aircraft state (used when localRole === 'spotter')
 const remotePlane = {
@@ -80,10 +99,18 @@ const remotePlane = {
   lastRecvTime: 0
 };
 
-function isBetterLanding(a, b) {
-  if (!a || a.grade === 'CRASH' || a.grade === 'OFF RUNWAY') return false;
-  if (!b) return true;
-  return a.sinkFpm < b.sinkFpm;
+function isInActiveMatch() {
+  return net.inRoom && match.state.phase !== 'lobby';
+}
+
+function isCompetitiveTurn() {
+  return isInActiveMatch() && match.state.mode === 'turn';
+}
+
+function broadcastMatchState() {
+  if (net.isHost && net.connected) {
+    net.send('match_state', match.serialize());
+  }
 }
 
 function setAppState(next) {
@@ -92,74 +119,35 @@ function setAppState(next) {
   menu.setState(next, { isSpotter: localRole === 'spotter' });
   if (next === 'menu') {
     mpUI.setSpotterMode(false);
+    mpUI.setPipVisible(false, false);
+    mpUI.updatePlaneMarker({ visible: false });
   } else {
     mpUI.setSpotterMode(localRole === 'spotter');
   }
 }
 
-function syncScoreboardUI() {
-  const peerRole = localRole === 'pilot' ? 'spotter' : 'pilot';
-  mpUI.updateScoreboard({
-    localName: net.localName || mpUI.callsign,
-    localRole,
-    localBest,
-    peerName: net.peerName,
-    peerRole,
-    peerBest,
-    connected: net.connected
-  });
+function syncRoomUI() {
   hud.setRoomButtonState(net.connected, net.inRoom);
+  if (!net.inRoom) return;
+  mpUI.setRoomState({
+    inRoom: net.inRoom,
+    code: net.roomCode,
+    inviteUrl: buildInviteUrl(net.roomCode),
+    statusText: net.connected
+      ? `Connected: ${net.peerName}`
+      : net.isHost
+      ? `Waiting for friend in ${net.roomCode}...`
+      : `Connecting to ${net.roomCode}...`,
+    statusState: net.connected ? 'connected' : 'waiting',
+    connected: net.connected,
+    isHost: net.isHost
+  });
+  mpUI.syncLobbyMatch(match.state, {
+    connected: net.connected,
+    isHost: net.isHost,
+    localName: net.localName
+  });
 }
-
-function applyRole(role) {
-  localRole = role;
-  hud.setControlMode(role);
-  mpUI.setSpotterMode(appState !== 'menu' && role === 'spotter');
-  hud.hideOverlays();
-
-  if (role === 'spotter') {
-    spotter.enable();
-    spotterAvatar.setVisible(false);
-    remotePlane.position.copy(physics.position);
-    remotePlane.targetPos.copy(physics.position);
-    remotePlane.quaternion.copy(physics.quaternion);
-    remotePlane.targetQuat.copy(physics.quaternion);
-    remotePlane.hud = physics.getHudSnapshot();
-  } else {
-    spotter.disable();
-    cameraRig.resetOrbit();
-    spotterAvatar.setVisible(net.connected);
-    spotterAvatar.setName(net.peerName || 'SPOTTER');
-    physics.resetToApproach();
-    aircraft.clearSmoke();
-    audio.resetCallouts();
-  }
-  syncScoreboardUI();
-}
-
-function resetApproach(broadcast = true) {
-  if (localRole !== 'pilot') return;
-  physics.resetToApproach();
-  aircraft.clearSmoke();
-  cameraRig.resetOrbit();
-  audio.resetCallouts();
-  hud.hideOverlays();
-  if (broadcast && net.connected) {
-    net.send('reset', { seed: getTerrainSeed() });
-  }
-}
-
-function swapRoles(broadcast = true) {
-  if (!net.connected) return;
-  const nextRole = localRole === 'pilot' ? 'spotter' : 'pilot';
-  applyRole(nextRole);
-  if (appState !== 'playing') setAppState('playing');
-  if (broadcast) {
-    net.send('swap_roles', { newPilot: nextRole === 'spotter' ? 'you' : 'me' });
-  }
-}
-
-let currentEnvId = 'golden';
 
 function applyEnvironment(envId, broadcast = true) {
   currentEnvId = world.setEnvironment(envId, renderer);
@@ -170,7 +158,7 @@ function applyEnvironment(envId, broadcast = true) {
   audio.setRainActive(currentEnvId === 'rain');
   hud.setEnvLabel(currentEnvId);
   menu.syncSettings({ envId: currentEnvId });
-  if (broadcast && net.connected) {
+  if (broadcast && net.connected && !isCompetitiveTurn()) {
     net.send('env', { envId: currentEnvId });
   }
 }
@@ -180,6 +168,149 @@ function cycleEnvironment() {
   const idx = ids.indexOf(currentEnvId);
   const next = ids[(idx + 1) % ids.length];
   applyEnvironment(next, true);
+}
+
+function applyRole(role) {
+  localRole = role;
+  hud.setControlMode(role);
+  hud.hideOverlays();
+  mpUI.hideModal();
+  if (appState !== 'menu') {
+    menu.setState('playing', { isSpotter: role === 'spotter' });
+  }
+  mpUI.setSpotterMode(appState !== 'menu' && role === 'spotter');
+  sentRolloutComplete = false;
+  spotterMoving = false;
+
+  if (role === 'spotter') {
+    spotter.enable();
+    spotterAvatar.setVisible(false);
+    remotePlane.position.copy(physics.position);
+    remotePlane.targetPos.copy(physics.position);
+    remotePlane.quaternion.copy(physics.quaternion);
+    remotePlane.targetQuat.copy(physics.quaternion);
+    remotePlane.hud = {
+      ...physics.getHudSnapshot(),
+      rolloutComplete: false,
+      crashed: false,
+      touchdownRecord: null
+    };
+    remotePlane.lastRecvTime = 0;
+    pipModeIdx = 0;
+  } else {
+    spotter.disable();
+    cameraRig.resetOrbit();
+    spotterAvatar.setVisible(net.connected);
+    spotterAvatar.setName(net.peerName || 'SPOTTER');
+    physics.resetToApproach();
+    aircraft.clearSmoke();
+    audio.resetCallouts();
+  }
+}
+
+function applyMatchState() {
+  const s = match.state;
+
+  // Keep terrain seed synced across both players
+  if (typeof s.terrainSeed === 'number' && s.terrainSeed !== getTerrainSeed()) {
+    world.rebuildTerrain(s.terrainSeed);
+    menu.setTerrainSeed(s.terrainSeed);
+  }
+
+  if (s.phase === 'lobby') {
+    lastPhase = 'lobby';
+    lastTurnKey = '';
+    sentTurnCompleteKey = '';
+    setAppState('menu');
+    syncRoomUI();
+    if (net.inRoom) mpUI.showModal();
+    mpUI.updateMatchHUD(s, { isHost: net.isHost, connected: net.connected, inMatch: false });
+    return;
+  }
+
+  // Active match phases: turn_intro | flying | turn_summary | match_over
+  mpUI.hideModal();
+  hud.hideOverlays();
+  const wasLobby = lastPhase === 'lobby';
+  const nextTurnKey = match.getTurnKey();
+  const turnChanged = nextTurnKey !== lastTurnKey || wasLobby;
+  lastTurnKey = nextTurnKey;
+  lastPhase = s.phase;
+
+  if (wasLobby) {
+    pipOpen = true;
+  }
+
+  if (turnChanged) {
+    sentTurnCompleteKey = '';
+    const cond = s.roundCond || { approachId: s.approachId, windIndex: s.windIndex, envId: s.envId };
+    physics.setApproachPreset(cond.approachId || 'short');
+    physics.setWindIndex(typeof cond.windIndex === 'number' ? cond.windIndex : 1);
+    hud.setWindLabel(physics.windPreset);
+    applyEnvironment(cond.envId || 'golden', false);
+
+    const nextRole = match.getLocalRole(net.isHost);
+    applyRole(nextRole);
+    if (nextRole === 'pilot' && net.connected) {
+      net.send('reset', { seed: getTerrainSeed() });
+    }
+  }
+
+  if (appState !== 'playing') {
+    setAppState('playing');
+  }
+
+  syncRoomUI();
+  mpUI.updateMatchHUD(s, { isHost: net.isHost, connected: net.connected, inMatch: true });
+}
+
+function resetApproach(broadcast = true) {
+  if (localRole !== 'pilot') return;
+  if (isCompetitiveTurn()) return; // Locked during scored turns
+  physics.resetToApproach();
+  aircraft.clearSmoke();
+  cameraRig.resetOrbit();
+  audio.resetCallouts();
+  hud.hideOverlays();
+  if (broadcast && net.connected) {
+    net.send('reset', { seed: getTerrainSeed() });
+  }
+}
+
+function swapFreePlayRoles(broadcast = true) {
+  if (!net.connected || isCompetitiveTurn()) return;
+  hud.hideOverlays();
+  mpUI.hideModal();
+  if (net.isHost) {
+    match.swapFreePlayPilot();
+    broadcastMatchState();
+    applyMatchState();
+  } else if (broadcast) {
+    net.send('req_swap', {});
+  }
+}
+
+function leaveRoomToMenu() {
+  net.leave();
+  match.resetToLobby({
+    hostName: mpUI.callsign,
+    guestName: 'Spotter',
+    terrainSeed: getTerrainSeed(),
+    approachId: menu.selectedApproach,
+    windIndex: physics.windIndex,
+    envId: currentEnvId
+  });
+  lastPhase = 'lobby';
+  lastTurnKey = '';
+  sentTurnCompleteKey = '';
+  spotterAvatar.setVisible(false);
+  mpUI.clearInviteMode();
+  mpUI.setRoomState({ inRoom: false, connected: false, statusText: 'Solo mode', statusState: 'idle', isHost: false });
+  mpUI.updateMatchHUD(match.state, { isHost: false, connected: false, inMatch: false });
+  mpUI.hideModal();
+  applyRole('pilot');
+  setAppState('menu');
+  hud.setRoomButtonState(false, false);
 }
 
 const hud = new LandingHUD(app, {
@@ -197,7 +328,7 @@ const hud = new LandingHUD(app, {
   },
   onCycleEnv: () => cycleEnvironment(),
   onCycleWind: () => {
-    if (localRole !== 'pilot') return;
+    if (localRole !== 'pilot' || isCompetitiveTurn()) return;
     const preset = physics.cycleWind();
     hud.setWindLabel(preset);
     menu.syncSettings({ windIndex: physics.windIndex });
@@ -206,18 +337,26 @@ const hud = new LandingHUD(app, {
   onToggleRoom: () => {
     mpUI.toggleModal();
   },
-  onSwapRoles: () => swapRoles(true),
+  onSwapRoles: () => {
+    if (isCompetitiveTurn() && match.state.phase === 'turn_summary') {
+      if (net.isHost) {
+        match.advanceFromSummary();
+        broadcastMatchState();
+        applyMatchState();
+      } else {
+        net.send('req_next_turn', {});
+      }
+      return;
+    }
+    swapFreePlayRoles(true);
+  },
   onOpenMenu: (goHome = false) => {
     if (goHome) {
-      if (net.inRoom) {
-        net.leave();
-        localBest = null;
-        peerBest = null;
-        spotterAvatar.setVisible(false);
-        mpUI.setRoomState({ inRoom: false, connected: false, statusText: 'Solo mode', statusState: 'idle' });
+      if (net.inRoom) leaveRoomToMenu();
+      else {
+        applyRole('pilot');
+        setAppState('menu');
       }
-      applyRole('pilot');
-      setAppState('menu');
     } else {
       setAppState(appState === 'paused' ? 'playing' : 'paused');
     }
@@ -233,7 +372,6 @@ const menu = new GameMenu(app, {
     if (restartNow && appState === 'paused') {
       hud.hideOverlays();
       audio.resetCallouts();
-      if (net.connected) net.send('reset', {});
     }
   },
   onSelectWind: (idx) => {
@@ -241,7 +379,7 @@ const menu = new GameMenu(app, {
     hud.setWindLabel(preset);
   },
   onSelectEnv: (envId) => {
-    applyEnvironment(envId, true);
+    applyEnvironment(envId, false);
   },
   onSelectCamera: (mode) => {
     cameraRig.setModeByName(mode);
@@ -251,17 +389,14 @@ const menu = new GameMenu(app, {
     const nextSeed = 1000 + Math.floor(Math.random() * 8999);
     world.rebuildTerrain(nextSeed);
     menu.setTerrainSeed(nextSeed);
-    if (net.connected) net.send('reset', { seed: nextSeed });
+    if (net.inRoom && net.isHost && match.state.phase === 'lobby') {
+      match.updateConfig({ terrainSeed: nextSeed });
+      broadcastMatchState();
+    }
   },
   onPlaySolo: () => {
     audio.unlock();
-    if (net.inRoom) {
-      net.leave();
-      localBest = null;
-      peerBest = null;
-      spotterAvatar.setVisible(false);
-      mpUI.setRoomState({ inRoom: false, connected: false, statusText: 'Solo mode', statusState: 'idle' });
-    }
+    if (net.inRoom) leaveRoomToMenu();
     applyRole('pilot');
     cameraRig.setModeByName(menu.selectedCamera);
     hud.setCameraLabel(menu.selectedCamera);
@@ -271,50 +406,53 @@ const menu = new GameMenu(app, {
     audio.unlock();
     mpUI.showModal();
   },
-  onResume: () => {
-    setAppState('playing');
-  },
+  onResume: () => setAppState('playing'),
   onRestart: () => {
     resetApproach(true);
     setAppState('playing');
   },
   onReturnToMenu: () => {
-    if (net.inRoom) {
-      net.leave();
-      localBest = null;
-      peerBest = null;
-      spotterAvatar.setVisible(false);
-      mpUI.setRoomState({ inRoom: false, connected: false, statusText: 'Solo mode', statusState: 'idle' });
+    if (net.inRoom) leaveRoomToMenu();
+    else {
+      applyRole('pilot');
+      setAppState('menu');
     }
-    applyRole('pilot');
-    setAppState('menu');
   }
 });
 
 const mpUI = new MultiplayerUI(app, {
   onCreateRoom: (name) => {
     const info = net.createRoom(name);
-    localBest = null;
-    peerBest = null;
-    applyRole('pilot');
-    setAppState('playing');
+    match.resetToLobby({
+      hostName: net.localName,
+      guestName: 'Waiting...',
+      terrainSeed: getTerrainSeed(),
+      approachId: menu.selectedApproach,
+      windIndex: physics.windIndex,
+      envId: currentEnvId
+    });
+    lastPhase = 'lobby';
+    lastTurnKey = '';
+    setAppState('menu');
     mpUI.setRoomState({
       inRoom: true,
       code: info.code,
       inviteUrl: info.inviteUrl,
       statusText: `Waiting for friend in ${info.code}...`,
       statusState: 'waiting',
-      connected: false
+      connected: false,
+      isHost: true
     });
-    syncScoreboardUI();
+    mpUI.syncLobbyMatch(match.state, { connected: false, isHost: true, localName: net.localName });
+    hud.setRoomButtonState(false, true);
   },
   onJoinRoom: (code, name) => {
     const ok = net.joinRoom(code, name);
     if (!ok) return;
-    localBest = null;
-    peerBest = null;
-    applyRole('spotter');
-    setAppState('playing');
+    mpUI.clearInviteMode();
+    lastPhase = 'lobby';
+    lastTurnKey = '';
+    setAppState('menu');
     const clean = net.roomCode;
     mpUI.setRoomState({
       inRoom: true,
@@ -322,24 +460,95 @@ const mpUI = new MultiplayerUI(app, {
       inviteUrl: buildInviteUrl(clean),
       statusText: `Joining room ${clean}...`,
       statusState: 'waiting',
-      connected: false
+      connected: false,
+      isHost: false
     });
-    syncScoreboardUI();
+    mpUI.syncLobbyMatch(match.state, { connected: false, isHost: false, localName: net.localName });
+    hud.setRoomButtonState(false, true);
   },
-  onSwapRoles: () => swapRoles(true),
-  onLeaveRoom: () => {
-    net.leave();
-    localBest = null;
-    peerBest = null;
-    applyRole('pilot');
-    spotterAvatar.setVisible(false);
-    mpUI.setRoomState({ inRoom: false, connected: false, statusText: 'Solo mode', statusState: 'idle' });
-    syncScoreboardUI();
+  onRename: (name) => {
+    const clean = net.setLocalName(name);
+    const key = net.isHost ? 'host' : 'guest';
+    match.setPlayerName(key, clean);
+    if (net.connected) {
+      net.send('nickname', { name: clean });
+      if (net.isHost) broadcastMatchState();
+    }
+    syncRoomUI();
+  },
+  onUpdateConfig: (patch) => {
+    if (!net.isHost || match.state.phase !== 'lobby') return;
+    match.updateConfig(patch);
+    broadcastMatchState();
+    syncRoomUI();
+  },
+  onStartMatch: () => {
+    // Hard guard: never start before both players connect
+    if (!net.isHost || !net.connected) return;
+    const started = match.startMatch(true);
+    if (!started) return;
+    broadcastMatchState();
+    applyMatchState();
+  },
+  onNextTurn: () => {
+    if (!isCompetitiveTurn() || match.state.phase !== 'turn_summary') return;
+    if (net.isHost) {
+      match.advanceFromSummary();
+      broadcastMatchState();
+      applyMatchState();
+    } else {
+      net.send('req_next_turn', {});
+    }
+  },
+  onRematch: () => {
+    if (!net.connected) return;
+    if (net.isHost) {
+      match.startRematch(true);
+      broadcastMatchState();
+      applyMatchState();
+    } else {
+      net.send('req_rematch', {});
+      mpUI.showReaction('ROOM', 'Rematch requested!');
+    }
+  },
+  onBackToLobby: () => {
+    if (!net.isHost) return;
+    match.resetToLobby({
+      hostName: match.state.players.host.name,
+      guestName: match.state.players.guest.name,
+      terrainSeed: getTerrainSeed(),
+      approachId: match.state.approachId,
+      windIndex: match.state.windIndex,
+      envId: match.state.envId
+    });
+    broadcastMatchState();
+    applyMatchState();
+  },
+  onSwapRoles: () => {
+    if (isCompetitiveTurn() && match.state.phase === 'turn_summary') {
+      if (net.isHost) {
+        match.advanceFromSummary();
+        broadcastMatchState();
+        applyMatchState();
+      } else {
+        net.send('req_next_turn', {});
+      }
+      return;
+    }
+    swapFreePlayRoles(true);
+  },
+  onLeaveRoom: () => leaveRoomToMenu(),
+  onCyclePipMode: () => {
+    if (localRole === 'spotter') {
+      pipModeIdx = (pipModeIdx + 1) % SPOTTER_PIP_MODES.length;
+    }
+  },
+  onTogglePip: () => {
+    pipOpen = !pipOpen;
   },
   onVantage: (idx) => {
     if (localRole === 'spotter') {
       spotter.teleportToVantage(idx);
-      spotter.setAutoTrack(true);
     }
   },
   onToggleTrack: () => {
@@ -366,45 +575,79 @@ net.onStatus = (text, state) => {
     inviteUrl: buildInviteUrl(net.roomCode),
     statusText: text,
     statusState: state,
-    connected: net.connected
+    connected: net.connected,
+    isHost: net.isHost
   });
 };
 
 net.onPeerConnected = ({ name, isHost }) => {
-  mpUI.setRoomState({
-    inRoom: true,
-    code: net.roomCode,
-    inviteUrl: buildInviteUrl(net.roomCode),
-    statusText: `Connected: ${name}`,
-    statusState: 'connected',
-    connected: true
-  });
   mpUI.showReaction('ROOM', `${name} joined!`);
   if (isHost) {
-    applyRole('pilot');
-    setAppState('playing');
-    spotterAvatar.setVisible(true);
-    spotterAvatar.setName(name);
-    net.send('reset', { seed: getTerrainSeed() });
+    match.setPlayerName('host', net.localName);
+    match.setPlayerName('guest', name);
+    broadcastMatchState();
   } else {
-    applyRole('spotter');
-    setAppState('playing');
-    mpUI.hideModal();
+    match.setPlayerName('guest', net.localName);
+    match.setPlayerName('host', name);
   }
-  syncScoreboardUI();
+  syncRoomUI();
+  mpUI.showModal(); // Stay in Match Lobby until Host explicitly clicks Start Match!
 };
 
 net.onPeerDisconnected = () => {
   spotterAvatar.setVisible(false);
   mpUI.showReaction('ROOM', 'Friend disconnected');
-  if (localRole === 'spotter') {
-    applyRole('pilot');
+  if (net.isHost) {
+    match.resetToLobby({
+      hostName: net.localName,
+      guestName: 'Waiting...',
+      terrainSeed: getTerrainSeed(),
+      approachId: match.state.approachId,
+      windIndex: match.state.windIndex,
+      envId: match.state.envId
+    });
+    lastPhase = 'lobby';
+    lastTurnKey = '';
+    setAppState('menu');
+    mpUI.showModal();
+  } else {
+    leaveRoomToMenu();
+    return;
   }
-  syncScoreboardUI();
+  syncRoomUI();
 };
 
 net.onMessage = (type, p) => {
-  if (type === 'plane' && localRole === 'spotter') {
+  if (type === 'match_state' && !net.isHost && p) {
+    match.applyRemoteState(p);
+    applyMatchState();
+  } else if (type === 'nickname' && p?.name) {
+    const peerKey = net.isHost ? 'guest' : 'host';
+    net.peerName = String(p.name).slice(0, 16);
+    match.setPlayerName(peerKey, net.peerName);
+    spotterAvatar.setName(net.peerName);
+    if (net.isHost) broadcastMatchState();
+    syncRoomUI();
+  } else if (type === 'req_next_turn' && net.isHost) {
+    if (match.state.phase === 'turn_summary') {
+      match.advanceFromSummary();
+      broadcastMatchState();
+      applyMatchState();
+    }
+  } else if (type === 'req_rematch' && net.isHost) {
+    if (net.connected) {
+      match.startRematch(true);
+      broadcastMatchState();
+      applyMatchState();
+    }
+  } else if (type === 'req_swap' && net.isHost) {
+    swapFreePlayRoles(false);
+  } else if (type === 'turn_complete' && net.isHost && p?.record) {
+    if (match.recordTurnResult(p.record)) {
+      broadcastMatchState();
+      applyMatchState();
+    }
+  } else if (type === 'plane' && localRole === 'spotter') {
     remotePlane.targetPos.set(p.px, p.py, p.pz);
     remotePlane.velocity.set(p.vx, p.vy, p.vz);
     remotePlane.targetQuat.set(p.qx, p.qy, p.qz, p.qw);
@@ -430,6 +673,9 @@ net.onMessage = (type, p) => {
     }
     remotePlane.lastRecvTime = performance.now();
   } else if (type === 'spotter' && localRole === 'pilot') {
+    _spotterPos.set(p.x, p.y + 1.75, p.z);
+    spotterMoving = Boolean(p.moving);
+    spotterYaw = typeof p.yaw === 'number' ? p.yaw : spotterYaw;
     spotterAvatar.setVisible(true);
     spotterAvatar.setName(net.peerName || 'SPOTTER');
     spotterAvatar.setPose(p);
@@ -440,10 +686,6 @@ net.onMessage = (type, p) => {
     remotePlane.hud.touchdownRecord = p;
     const dist = spotter.position.distanceTo(remotePlane.position);
     audio.playTouchdownChirp(p.sinkFpm, false, dist);
-    if (isBetterLanding(p, peerBest)) {
-      peerBest = { grade: p.grade, sinkFpm: p.sinkFpm };
-      syncScoreboardUI();
-    }
   } else if (type === 'nose_touchdown' && localRole === 'spotter') {
     const dist = spotter.position.distanceTo(remotePlane.position);
     audio.playTouchdownChirp(p.sinkFpm, true, dist);
@@ -452,6 +694,9 @@ net.onMessage = (type, p) => {
     remotePlane.hud.touchdownRecord = p;
   } else if (type === 'env' && p?.envId) {
     applyEnvironment(p.envId, false);
+  } else if (type === 'wind' && typeof p?.index === 'number') {
+    physics.setWindIndex(p.index);
+    hud.setWindLabel(physics.windPreset);
   } else if (type === 'reset' && localRole === 'spotter') {
     if (p && typeof p.seed === 'number' && p.seed !== getTerrainSeed()) {
       world.rebuildTerrain(p.seed);
@@ -460,15 +705,8 @@ net.onMessage = (type, p) => {
     aircraft.clearSmoke();
     hud.hideOverlays();
     remotePlane.lastRecvTime = 0;
-  } else if (type === 'swap_roles') {
-    applyRole(p.newPilot === 'you' ? 'pilot' : 'spotter');
-    setAppState('playing');
-    mpUI.showReaction('SWAP', localRole === 'pilot' ? 'Your turn to fly!' : 'Watching friend land!');
   } else if (type === 'reaction') {
     mpUI.showReaction(p.from || net.peerName || 'Friend', p.label);
-  } else if (type === 'score' && p) {
-    peerBest = p;
-    syncScoreboardUI();
   }
 };
 
@@ -484,16 +722,8 @@ physics.onTouchdown = (record) => {
   if (localRole !== 'pilot') return;
   hud.showTouchdownToast(record);
   audio.playTouchdownChirp(record.sinkFpm, false, 0);
-
-  // Persist local Personal Best on successful on-runway landings
   const saved = saveLandingRecord(record);
   menu.refreshPersonalBest(saved);
-
-  if (isBetterLanding(record, localBest)) {
-    localBest = { grade: record.grade, sinkFpm: record.sinkFpm };
-    syncScoreboardUI();
-    if (net.connected) net.send('score', localBest);
-  }
   if (net.connected) {
     net.send('touchdown', record);
   }
@@ -511,7 +741,6 @@ window.addEventListener('pointerdown', () => audio.unlock(), { once: true });
 
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-
   const code = e.code;
 
   if (code === 'KeyP' && !e.repeat) {
@@ -519,10 +748,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Escape handles closing modals / toggling Pause Menu cleanly
+  if (code === 'KeyV' && !e.repeat && isInActiveMatch()) {
+    pipOpen = !pipOpen;
+    return;
+  }
+
   if (code === 'Escape' && !e.repeat) {
     if (mpUI.modalBackdrop.classList.contains('visible')) {
-      mpUI.hideModal();
+      if (!net.inRoom || isInActiveMatch()) mpUI.hideModal();
     } else if (appState === 'menu' && menu.controlsOpen) {
       menu.setControlsOpen(false);
     } else if (appState === 'playing') {
@@ -534,7 +767,6 @@ window.addEventListener('keydown', (e) => {
   }
 
   if (appState !== 'playing') return;
-
   audio.unlock();
   if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
     e.preventDefault();
@@ -545,7 +777,7 @@ window.addEventListener('keydown', (e) => {
       if (code === 'KeyF') physics.cycleFlaps();
       else if (code === 'KeyG') physics.toggleGear();
       else if (code === 'KeyX') physics.toggleReverse();
-      else if (code === 'KeyU') {
+      else if (code === 'KeyU' && !isCompetitiveTurn()) {
         const preset = physics.cycleWind();
         hud.setWindLabel(preset);
         menu.syncSettings({ windIndex: physics.windIndex });
@@ -556,23 +788,14 @@ window.addEventListener('keydown', (e) => {
       } else if (code === 'KeyR') resetApproach(true);
     } else {
       if (code === 'KeyT') spotter.toggleAutoTrack();
-      else if (code === 'Digit1') {
-        spotter.teleportToVantage(0);
-        spotter.setAutoTrack(true);
-      } else if (code === 'Digit2') {
-        spotter.teleportToVantage(1);
-        spotter.setAutoTrack(true);
-      } else if (code === 'Digit3') {
-        spotter.teleportToVantage(2);
-        spotter.setAutoTrack(true);
-      } else if (code === 'Digit4') {
-        spotter.teleportToVantage(3);
-        spotter.setAutoTrack(true);
-      }
+      else if (code === 'Digit1') spotter.teleportToVantage(0);
+      else if (code === 'Digit2') spotter.teleportToVantage(1);
+      else if (code === 'Digit3') spotter.teleportToVantage(2);
+      else if (code === 'Digit4') spotter.teleportToVantage(3);
     }
 
     if (code === 'KeyM') hud.setMuteLabel(audio.toggleMute());
-    if (code === 'KeyL') cycleEnvironment();
+    if (code === 'KeyL' && !isCompetitiveTurn()) cycleEnvironment();
   }
 
   keys.add(code);
@@ -597,27 +820,160 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) syncCanvasSize();
 });
 
-// Fast-path: if opened via a friend's invite link (?room=XXXXXX), skip title menu & join directly!
+// Invite link (?room=XXXXXX): show Nickname + Join prompt — NEVER auto-join or auto-start!
 const initialParams = new URLSearchParams(window.location.search);
 const urlRoom = initialParams.get('room');
+setAppState('menu');
 if (urlRoom) {
-  const defaultSpotter = 'Spotter';
-  mpUI.setCallsign(defaultSpotter);
+  mpUI.setInviteCode(urlRoom);
   mpUI.showModal();
-  applyRole('spotter');
-  setAppState('playing');
-  net.joinRoom(urlRoom, defaultSpotter);
-  mpUI.setRoomState({
-    inRoom: true,
-    code: urlRoom.toUpperCase(),
-    inviteUrl: buildInviteUrl(urlRoom),
-    statusText: `Joining room ${urlRoom.toUpperCase()}...`,
-    statusState: 'waiting',
-    connected: false
+}
+
+function updatePipCameraForRole(planeState) {
+  if (localRole === 'spotter') {
+    const mode = SPOTTER_PIP_MODES[pipModeIdx] || 'TRACK';
+    if (mode === 'TRACK') {
+      pipCamera.position.copy(spotter.position);
+      _pipTarget.copy(planeState.position);
+      pipCamera.lookAt(_pipTarget);
+      const dist = Math.max(25, spotter.position.distanceTo(planeState.position));
+      pipCamera.fov = Math.max(10, Math.min(48, (54 * 260) / dist));
+    } else if (mode === 'CHASE') {
+      _pipOffset.set(0, 9.5, 44).applyQuaternion(planeState.quaternion);
+      pipCamera.position.copy(planeState.position).add(_pipOffset);
+      pipCamera.position.y = Math.max(2.5, pipCamera.position.y);
+      _pipTarget.set(0, 1.5, -18).applyQuaternion(planeState.quaternion).add(planeState.position);
+      pipCamera.lookAt(_pipTarget);
+      pipCamera.fov = 48;
+    } else {
+      // NOSE approach view
+      _pipOffset.set(0, 0.9, -15.8).applyQuaternion(planeState.quaternion);
+      pipCamera.position.copy(planeState.position).add(_pipOffset);
+      _pipTarget.set(0, -1.6, -120).applyQuaternion(planeState.quaternion).add(planeState.position);
+      pipCamera.lookAt(_pipTarget);
+      pipCamera.fov = 52;
+    }
+    return mode;
+  }
+
+  // Pilot sees a live view right behind the ground Spotter watching their Boeing come in
+  _pipOffset.subVectors(_spotterPos, planeState.position);
+  _pipOffset.y = 0;
+  const hLen = Math.hypot(_pipOffset.x, _pipOffset.z) || 1;
+  _pipOffset.x = (_pipOffset.x / hLen) * 5.8;
+  _pipOffset.z = (_pipOffset.z / hLen) * 5.8;
+  pipCamera.position.set(_spotterPos.x + _pipOffset.x, _spotterPos.y + 2.2, _spotterPos.z + _pipOffset.z);
+  pipCamera.lookAt(planeState.position);
+  const dist = Math.max(25, pipCamera.position.distanceTo(planeState.position));
+  pipCamera.fov = Math.max(16, Math.min(52, (54 * 220) / dist));
+  return null;
+}
+
+function getPilotStatusLabel(planeHud) {
+  if (isCompetitiveTurn() && match.state.phase === 'turn_intro') return 'COUNTDOWN';
+  if (planeHud?.goAroundActive) return 'GO AROUND';
+  if (planeHud?.onGround) return planeHud?.reverseActive ? 'REVERSING' : 'ROLLING OUT';
+  if ((planeHud?.altAglFt ?? 999) <= 65) return 'FLARING';
+  return 'APPROACHING';
+}
+
+function projectTargetMarker(worldPos, { variant, callsign, status, distM, altText, onGround }) {
+  const w = app.clientWidth || window.innerWidth;
+  const h = app.clientHeight || window.innerHeight;
+  const distText = distM >= 1000 ? `${(distM / 1852).toFixed(1)} NM` : `${Math.round(distM)} m`;
+
+  _markerVec.copy(worldPos).project(camera);
+  const inFront = _markerVec.z < 1 && _markerVec.z > -1;
+  const onScreen = inFront && Math.abs(_markerVec.x) <= 0.86 && Math.abs(_markerVec.y) <= 0.86;
+
+  if (onScreen) {
+    mpUI.updateTargetMarker({
+      visible: true,
+      variant,
+      onScreen: true,
+      x: (_markerVec.x * 0.5 + 0.5) * w,
+      y: (-_markerVec.y * 0.5 + 0.5) * h,
+      callsign,
+      status,
+      distText,
+      altText,
+      onGround
+    });
+    return;
+  }
+
+  let nx = _markerVec.x;
+  let ny = -_markerVec.y;
+  if (_markerVec.z >= 1) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const angleRad = Math.atan2(ny, nx);
+  const marginX = 76;
+  const marginTop = 128;
+  const marginBottom = 84;
+  const rx = (w * 0.5) - marginX;
+  const ry = (h * 0.5) - Math.max(marginTop, marginBottom);
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const scale = Math.min(Math.abs(cos) > 0.001 ? rx / Math.abs(cos) : Infinity, Math.abs(sin) > 0.001 ? ry / Math.abs(sin) : Infinity);
+  mpUI.updateTargetMarker({
+    visible: true,
+    variant,
+    onScreen: false,
+    x: Math.max(marginX, Math.min(w - marginX, w * 0.5 + cos * scale)),
+    y: Math.max(marginTop, Math.min(h - marginBottom, h * 0.5 + sin * scale)),
+    angleRad,
+    callsign,
+    status,
+    distText,
+    altText,
+    onGround
   });
-  syncScoreboardUI();
-} else {
-  setAppState('menu');
+}
+
+function updatePeerMarker(planePos, planeHud) {
+  if (!isInActiveMatch() || appState !== 'playing') {
+    mpUI.updateTargetMarker({ visible: false });
+    return;
+  }
+
+  if (localRole === 'spotter') {
+    const pilotKey = match.state.activePilot;
+    const callsign = (match.state.players[pilotKey]?.name || net.peerName || 'PILOT').toUpperCase();
+    const status = getPilotStatusLabel(planeHud);
+    const distM = spotter.position.distanceTo(planePos);
+    const altText = planeHud?.onGround ? 'ON RWY' : `${planeHud?.altAglFt ?? 0} FT`;
+    _pipTarget.set(planePos.x, planePos.y + 3.8, planePos.z);
+    projectTargetMarker(_pipTarget, {
+      variant: 'pilot',
+      callsign,
+      status,
+      distM,
+      altText,
+      onGround: Boolean(planeHud?.onGround)
+    });
+    return;
+  }
+
+  // Pilot sees the ground Spotter's nickname & activity marker ("vice versa")
+  if (!net.connected) {
+    mpUI.updateTargetMarker({ visible: false });
+    return;
+  }
+  const spotterKey = match.state.activePilot === 'host' ? 'guest' : 'host';
+  const callsign = (match.state.players[spotterKey]?.name || net.peerName || 'SPOTTER').toUpperCase();
+  const status = spotterMoving ? 'WALKING' : 'WATCHING';
+  const distM = planePos.distanceTo(_spotterPos);
+  _pipTarget.set(_spotterPos.x, _spotterPos.y + 2.4, _spotterPos.z);
+  projectTargetMarker(_pipTarget, {
+    variant: 'spotter',
+    callsign,
+    status,
+    distM,
+    altText: '',
+    onGround: true
+  });
 }
 
 let lastTime = performance.now();
@@ -652,23 +1008,45 @@ function animate(now) {
   const dt = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
 
-  // Live cinematic orbiting showcase while on the Main Menu
+  // Tick competitive turn-based match timer & countdowns
+  if (isInActiveMatch()) {
+    const { event } = match.tick(dt, net.isHost);
+    if (event && net.isHost) {
+      broadcastMatchState();
+      applyMatchState();
+    }
+    if (net.isHost && net.connected) {
+      matchSyncAccum += dt;
+      if (matchSyncAccum >= 1.8) {
+        matchSyncAccum = 0;
+        broadcastMatchState();
+      }
+    }
+    mpUI.updateMatchHUD(match.state, { isHost: net.isHost, connected: net.connected, inMatch: true });
+  }
+
+  // Live cinematic orbiting showcase while on the Main Menu / Lobby
   if (appState === 'menu') {
     renderer.shadowMap.autoUpdate = true;
-    aircraft.syncFromPhysics(physics, dt); // fans spin, strobes blink, smoke clears
+    aircraft.syncFromPhysics(physics, dt);
     cameraRig.updateMenuOrbit(physics.position, dt);
     camera.updateMatrixWorld();
-    world.update(dt, physics.position, camera.position, camera); // clouds drift, rain falls, culling & LOD!
+    world.update(dt, physics.position, camera.position, camera, null);
     world.updatePapi(physics.position);
     mpUI.tick(dt);
     renderer.render(scene, camera);
   } else {
-    // Solo pause holds physics & shadow map cleanly in place
     const freezeSolo = appState === 'paused' && !net.connected;
+    const freezeTurnIntro = isCompetitiveTurn() && match.state.phase === 'turn_intro';
+    const freezeTurnOver =
+      isCompetitiveTurn() && (match.state.phase === 'turn_summary' || match.state.phase === 'match_over');
     renderer.shadowMap.autoUpdate = !freezeSolo;
 
+    let activePlaneState = physics;
+    let activeHudSnap = null;
+
     if (localRole === 'pilot') {
-      if (!freezeSolo) {
+      if (!freezeSolo && !freezeTurnIntro && !freezeTurnOver) {
         const pitch =
           appState === 'playing'
             ? (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) -
@@ -698,20 +1076,34 @@ function animate(now) {
       aircraft.syncFromPhysics(physics, freezeSolo ? 0 : dt);
       cameraRig.update(physics, dt);
       camera.updateMatrixWorld();
-      world.update(freezeSolo ? 0 : dt, physics.position, camera.position, camera);
-      const papi = world.updatePapi(physics.position);
-      spotterAvatar.update(dt);
+      activeHudSnap = physics.getHudSnapshot();
 
-      const snap = physics.getHudSnapshot();
-      hud.update(snap, papi.status, freezeSolo ? 0 : dt, { isSpotter: false, mpConnected: net.connected });
-      audio.update(snap, dt, 0);
-
-      if (snap.rolloutComplete && !sentRolloutComplete) {
-        sentRolloutComplete = true;
-        if (net.connected && snap.touchdownRecord) {
-          net.send('rollout_complete', snap.touchdownRecord);
+      // Report turn completion in competitive Turn Match
+      if (
+        isCompetitiveTurn() &&
+        match.state.phase === 'flying' &&
+        (activeHudSnap.rolloutComplete || activeHudSnap.crashed) &&
+        activeHudSnap.touchdownRecord
+      ) {
+        const tk = match.getTurnKey();
+        if (sentTurnCompleteKey !== tk) {
+          sentTurnCompleteKey = tk;
+          if (net.isHost) {
+            match.recordTurnResult(activeHudSnap.touchdownRecord);
+            broadcastMatchState();
+            applyMatchState();
+          } else {
+            net.send('turn_complete', { record: activeHudSnap.touchdownRecord });
+          }
         }
-      } else if (!snap.rolloutComplete) {
+      }
+
+      if (activeHudSnap.rolloutComplete && !sentRolloutComplete) {
+        sentRolloutComplete = true;
+        if (net.connected && activeHudSnap.touchdownRecord) {
+          net.send('rollout_complete', activeHudSnap.touchdownRecord);
+        }
+      } else if (!activeHudSnap.rolloutComplete) {
         sentRolloutComplete = false;
       }
 
@@ -746,34 +1138,36 @@ function animate(now) {
             gs: Number(physics.groundSpeedMps.toFixed(1)),
             wf: Number(physics.wingFlex.toFixed(3)),
             hud: {
-              iasKts: snap.iasKts,
-              gsKts: snap.gsKts,
-              altAglFt: snap.altAglFt,
-              vsFpm: snap.vsFpm,
-              hdgDeg: snap.hdgDeg,
-              thrPct: snap.thrPct,
-              engineN1: snap.engineN1,
-              flapsDeg: snap.flapsDeg,
-              gearDown: snap.gearDown,
-              gearExtension: snap.gearExtension,
-              spoilersDeployed: snap.spoilersDeployed,
-              spoilersArmed: snap.spoilersArmed,
-              brakesOn: snap.brakesOn,
-              reverseActive: snap.reverseActive,
-              onGround: snap.onGround,
-              onRunway: snap.onRunway,
-              stallWarning: snap.stallWarning,
-              sinkRateWarning: snap.sinkRateWarning,
-              gearWarning: snap.gearWarning,
-              goAroundActive: snap.goAroundActive,
-              rolloutComplete: snap.rolloutComplete,
-              crashed: snap.crashed,
-              touchdownRecord: snap.touchdownRecord
+              iasKts: activeHudSnap.iasKts,
+              gsKts: activeHudSnap.gsKts,
+              altAglFt: activeHudSnap.altAglFt,
+              vsFpm: activeHudSnap.vsFpm,
+              hdgDeg: activeHudSnap.hdgDeg,
+              thrPct: activeHudSnap.thrPct,
+              engineN1: activeHudSnap.engineN1,
+              flapsDeg: activeHudSnap.flapsDeg,
+              gearDown: activeHudSnap.gearDown,
+              gearExtension: activeHudSnap.gearExtension,
+              spoilersDeployed: activeHudSnap.spoilersDeployed,
+              spoilersArmed: activeHudSnap.spoilersArmed,
+              brakesOn: activeHudSnap.brakesOn,
+              reverseActive: activeHudSnap.reverseActive,
+              onGround: activeHudSnap.onGround,
+              onRunway: activeHudSnap.onRunway,
+              stallWarning: activeHudSnap.stallWarning,
+              sinkRateWarning: activeHudSnap.sinkRateWarning,
+              gearWarning: activeHudSnap.gearWarning,
+              goAroundActive: activeHudSnap.goAroundActive,
+              rolloutComplete: activeHudSnap.rolloutComplete,
+              crashed: activeHudSnap.crashed,
+              touchdownRecord: activeHudSnap.touchdownRecord
             }
           });
         }
       }
+      spotterAvatar.update(dt);
     } else {
+      activePlaneState = remotePlane;
       const lerpRate = 1 - Math.exp(-14 * dt);
       if (remotePlane.lastRecvTime > 0) {
         remotePlane.targetPos.addScaledVector(remotePlane.velocity, dt);
@@ -784,12 +1178,7 @@ function animate(now) {
       aircraft.syncFromPhysics(remotePlane, dt);
       spotter.update(dt, appState === 'playing' ? keys : new Set(), remotePlane.position);
       camera.updateMatrixWorld();
-      world.update(dt, remotePlane.position, camera.position, camera);
-      const papi = world.updatePapi(remotePlane.position);
-      const distM = spotter.position.distanceTo(remotePlane.position);
-
-      hud.update(remotePlane.hud, papi.status, dt, { isSpotter: true, mpConnected: net.connected });
-      audio.update(remotePlane.hud, dt, distM);
+      activeHudSnap = remotePlane.hud;
 
       if (net.connected) {
         spotterSendAccum += dt;
@@ -800,8 +1189,78 @@ function animate(now) {
       }
     }
 
+    // Configure Live Picture-in-Picture (PiP) Cam during active multiplayer matches
+    const showPipChrome = isInActiveMatch() && appState === 'playing';
+    let activePipCam = null;
+    if (showPipChrome) {
+      const modeLabel = updatePipCameraForRole(activePlaneState);
+      mpUI.setPipVisible(true, pipOpen, {
+        title: localRole === 'spotter' ? 'PLANE CAM' : 'SPOTTER CAM',
+        modeLabel
+      });
+      if (pipOpen) {
+        const rect = mpUI.getPipViewportRect();
+        if (rect && rect.width > 12 && rect.height > 12) {
+          pipCamera.aspect = rect.width / rect.height;
+          pipCamera.far = camera.far;
+          pipCamera.updateProjectionMatrix();
+          pipCamera.updateMatrixWorld();
+          activePipCam = pipCamera;
+          mpUI.updatePipTelemetry(
+            `${activeHudSnap.iasKts} KT · ${activeHudSnap.altAglFt} FT · ${activeHudSnap.vsFpm} FPM`
+          );
+        }
+      }
+    } else {
+      mpUI.setPipVisible(false, false);
+    }
+
+    world.update(freezeSolo ? 0 : dt, activePlaneState.position, camera.position, camera, activePipCam);
+    const papi = world.updatePapi(activePlaneState.position);
+
+    hud.update(activeHudSnap, papi.status, freezeSolo ? 0 : dt, {
+      isSpotter: localRole === 'spotter',
+      mpConnected: net.connected,
+      suppressScorecard: isCompetitiveTurn()
+    });
+    const distM = localRole === 'spotter' ? spotter.position.distanceTo(activePlaneState.position) : 0;
+    audio.update(activeHudSnap, dt, distM);
+    updatePeerMarker(activePlaneState.position, activeHudSnap);
+
     mpUI.tick(dt);
+
+    // Main full-screen render pass
     renderer.render(scene, camera);
+
+    // Live PiP scissor viewport pass (reuses WebGL context & skips duplicate shadow map pass)
+    if (activePipCam) {
+      const rect = mpUI.getPipViewportRect();
+      if (rect && rect.width > 12 && rect.height > 12) {
+        const canvasW = Math.max(1, Math.floor(app.clientWidth || window.innerWidth));
+        const canvasH = Math.max(1, Math.floor(app.clientHeight || window.innerHeight));
+        const px = Math.round(rect.left);
+        const py = Math.round(canvasH - rect.bottom);
+        const pw = Math.round(rect.width);
+        const ph = Math.round(rect.height);
+
+        const prevShadowAuto = renderer.shadowMap.autoUpdate;
+        renderer.shadowMap.autoUpdate = false;
+        world.setSkyCenter(activePipCam.position);
+        world.setViewportScale(ph, currentDpr, activePipCam.fov);
+
+        renderer.setScissorTest(true);
+        renderer.setScissor(px, py, pw, ph);
+        renderer.setViewport(px, py, pw, ph);
+        renderer.clearDepth();
+        renderer.render(scene, activePipCam);
+
+        renderer.setScissorTest(false);
+        renderer.setViewport(0, 0, canvasW, canvasH);
+        world.setSkyCenter(camera.position);
+        world.setViewportScale(canvasH, currentDpr, camera.fov);
+        renderer.shadowMap.autoUpdate = prevShadowAuto;
+      }
+    }
   }
 
   // Smoothed FPS readout & adaptive DPR scaling
@@ -828,15 +1287,9 @@ function animate(now) {
 
 // Initial frame
 aircraft.syncFromPhysics(physics, 0.016);
-if (appState === 'menu') {
-  cameraRig.updateMenuOrbit(physics.position, 0.016);
-} else if (localRole === 'pilot') {
-  cameraRig.update(physics, 0.016);
-} else {
-  spotter.update(0.016, keys, physics.position);
-}
+cameraRig.updateMenuOrbit(physics.position, 0.016);
 camera.updateMatrixWorld();
-world.update(0.016, physics.position, camera.position, camera);
+world.update(0.016, physics.position, camera.position, camera, null);
 world.updatePapi(physics.position);
 renderer.render(scene, camera);
 reportPerf();

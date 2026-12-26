@@ -483,6 +483,8 @@ export class LandingWorld {
     this.rainPositions = null;
     this._frustum = new THREE.Frustum();
     this._projScreen = new THREE.Matrix4();
+    this._pipFrustum = new THREE.Frustum();
+    this._pipProjScreen = new THREE.Matrix4();
     this._tmpSphere = new THREE.Sphere();
     this.cullStats = {
       visibleChunks: 0,
@@ -1810,41 +1812,60 @@ export class LandingWorld {
     }
   }
 
-  update(dt, aircraftPos, cameraPos = aircraftPos, camera = null) {
+  setSkyCenter(pos) {
+    if (this.skyMesh && pos) {
+      this.skyMesh.position.copy(pos);
+    }
+  }
+
+  update(dt, aircraftPos, cameraPos = aircraftPos, camera = null, pipCamera = null) {
     this.skyTime += dt;
     if (this.skyUniforms) {
       this.skyUniforms.uTime.value = this.skyTime;
     }
 
     // Pin camera-centered sky dome
-    if (this.skyMesh && cameraPos) {
-      this.skyMesh.position.copy(cameraPos);
-    }
+    this.setSkyCenter(cameraPos);
 
-    // Build view frustum once per frame for strict visibility & LOD culling
+    // Build view frustum(s) once per frame for strict visibility & LOD culling
     let hasFrustum = false;
     if (camera) {
       this._projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       this._frustum.setFromProjectionMatrix(this._projScreen);
       hasFrustum = true;
     }
+    let hasPip = false;
+    if (pipCamera) {
+      this._pipProjScreen.multiplyMatrices(pipCamera.projectionMatrix, pipCamera.matrixWorldInverse);
+      this._pipFrustum.setFromProjectionMatrix(this._pipProjScreen);
+      hasPip = true;
+    }
 
     const camX = cameraPos ? cameraPos.x : aircraftPos.x;
     const camZ = cameraPos ? cameraPos.z : aircraftPos.z;
+    const pipX = hasPip ? pipCamera.position.x : camX;
+    const pipZ = hasPip ? pipCamera.position.z : camZ;
     const isRain = this.envId === 'rain';
     const maxTerrainDist = (isRain ? 5600 : 14000) + 1450;
-    const maxCloudDist = isRain ? 5400 : 13500;
 
     let visibleChunks = 0;
     let highLodChunks = 0;
     for (let i = 0; i < this.terrainChunks.length; i++) {
       const ch = this.terrainChunks[i];
-      const d = Math.hypot(ch.cx - camX, ch.cz - camZ);
-      const vis = d <= maxTerrainDist && (!hasFrustum || this._frustum.intersectsBox(ch.worldBox));
+      const dMain = Math.hypot(ch.cx - camX, ch.cz - camZ);
+      const inMain = dMain <= maxTerrainDist && (!hasFrustum || this._frustum.intersectsBox(ch.worldBox));
+      let inPip = false;
+      let dPip = Infinity;
+      if (hasPip) {
+        dPip = Math.hypot(ch.cx - pipX, ch.cz - pipZ);
+        inPip = dPip <= maxTerrainDist && this._pipFrustum.intersectsBox(ch.worldBox);
+      }
+      const vis = inMain || inPip;
       ch.mesh.visible = vis;
       if (vis) {
         visibleChunks++;
-        if (d < 4200) {
+        const dMin = Math.min(dMain, dPip);
+        if (dMin < 4200) {
           if (ch.mesh.geometry !== ch.highGeo) ch.mesh.geometry = ch.highGeo;
           highLodChunks++;
         } else if (ch.mesh.geometry !== ch.lowGeo) {

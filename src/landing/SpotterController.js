@@ -33,7 +33,7 @@ export class SpotterController {
 
     this.targetFov = 62;
     this.currentFov = 62;
-    this.autoTrack = true;
+    this.autoTrack = false;
     this.onTrackChange = null;
 
     this.dragging = false;
@@ -51,6 +51,7 @@ export class SpotterController {
   enable() {
     this.enabled = true;
     this.teleportToVantage(1); // Aiming point beside touchdown zone
+    this.setAutoTrack(false); // Free-roam by default; [T] toggles auto-track
   }
 
   disable() {

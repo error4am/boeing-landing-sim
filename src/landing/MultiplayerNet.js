@@ -62,6 +62,11 @@ export class MultiplayerNet {
     }
   }
 
+  setLocalName(name) {
+    this.localName = (name || (this.isHost ? 'Captain' : 'Spotter')).trim().slice(0, 16) || 'Player';
+    return this.localName;
+  }
+
   createRoom(name) {
     this.leave();
     this.localName = (name || 'Captain').trim().slice(0, 18) || 'Captain';
@@ -182,7 +187,7 @@ export class MultiplayerNet {
       this.peer = new Peer(this._peerConfig());
       this.peer.on('open', () => {
         if (this.connected) return;
-        const conn = this.peer.connect(`b737land-${this.roomCode}`, { reliable: false });
+        const conn = this.peer.connect(`b737land-${this.roomCode}`, { reliable: true });
         this._wireRtcConnection(conn);
       });
       this.peer.on('error', () => {

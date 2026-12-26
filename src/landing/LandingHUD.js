@@ -288,14 +288,13 @@ export class LandingHUD {
     return this.perfVisible;
   }
 
-  updatePerf({ fps, calls, tris, visibleChunks, totalChunks, dpr }) {
+  updatePerf({ fps, calls, visibleChunks, totalChunks }) {
     if (!this.perfVisible) return;
-    const trisK = tris >= 1000 ? `${(tris / 1000).toFixed(1)}k` : `${tris}`;
-    const text = `${Math.round(fps)} FPS · ${calls} calls · ${trisK} tris · ${visibleChunks}/${totalChunks} chunks · ${dpr.toFixed(2)}x`;
+    const text = `${Math.round(fps)} FPS · ${visibleChunks}/${totalChunks} · ${calls}c`;
     this._setText('perf', this.perfEl, text);
   }
 
-  update(hud, papiStatus, dt, { isSpotter = false, mpConnected = false } = {}) {
+  update(hud, papiStatus, dt, { isSpotter = false, mpConnected = false, suppressScorecard = false } = {}) {
     this._setHtml('ias', this.els.ias, `${hud.iasKts}<small>KT</small>`);
     this._setHtml('alt', this.els.alt, `${hud.altAglFt}<small>FT</small>`);
     this._setHtml('vs', this.els.vs, `${hud.vsFpm}<small>FPM</small>`);
@@ -352,7 +351,7 @@ export class LandingHUD {
       }
     }
 
-    if ((hud.rolloutComplete || hud.crashed) && hud.touchdownRecord) {
+    if (!suppressScorecard && (hud.rolloutComplete || hud.crashed) && hud.touchdownRecord) {
       const r = hud.touchdownRecord;
       this._setText('sTitle', this.sEls.title, hud.crashed ? 'Landing Failed' : 'Landing Complete');
       this._setText('sScore', this.sEls.score, `${r.score ?? 0}/100`);
