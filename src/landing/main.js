@@ -14,9 +14,14 @@ import { GameMenu, saveLandingRecord } from './GameMenu.js';
 
 const app = document.getElementById('app');
 
+const nativeDpr = window.devicePixelRatio || 1;
+const minDpr = 0.85;
+const maxDpr = Math.min(nativeDpr, 1.75);
+let currentDpr = Math.min(nativeDpr, 1.5);
+
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(currentDpr);
+renderer.setSize(Math.max(1, window.innerWidth), Math.max(1, window.innerHeight), false);
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.04;
@@ -26,10 +31,11 @@ renderer.domElement.id = 'landing-canvas';
 app.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.5, 16000);
+const camera = new THREE.PerspectiveCamera(54, window.innerWidth / window.innerHeight, 0.5, 14500);
 
 const world = new LandingWorld(scene);
 world.buildEnvironmentMap(renderer);
+world.setViewportScale(window.innerHeight, currentDpr, camera.fov);
 
 const aircraft = new BoeingAircraft(scene);
 const physics = new BoeingPhysics();
@@ -157,6 +163,8 @@ let currentEnvId = 'golden';
 
 function applyEnvironment(envId, broadcast = true) {
   currentEnvId = world.setEnvironment(envId, renderer);
+  camera.far = currentEnvId === 'rain' ? 6200 : 14500;
+  camera.updateProjectionMatrix();
   aircraft.setEnvironmentMode(currentEnvId);
   physics.setWetRunway(currentEnvId === 'rain');
   audio.setRainActive(currentEnvId === 'rain');
@@ -506,6 +514,11 @@ window.addEventListener('keydown', (e) => {
 
   const code = e.code;
 
+  if (code === 'KeyP' && !e.repeat) {
+    hud.togglePerf();
+    return;
+  }
+
   // Escape handles closing modals / toggling Pause Menu cleanly
   if (code === 'Escape' && !e.repeat) {
     if (mpUI.modalBackdrop.classList.contains('visible')) {
@@ -573,7 +586,9 @@ function syncCanvasSize() {
   const h = Math.max(1, Math.floor(app.clientHeight || window.innerHeight));
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(currentDpr);
   renderer.setSize(w, h, false);
+  world.setViewportScale(h, currentDpr, camera.fov);
 }
 const resizeObserver = new ResizeObserver(syncCanvasSize);
 resizeObserver.observe(app);
@@ -606,165 +621,213 @@ if (urlRoom) {
 }
 
 let lastTime = performance.now();
+let perfFrames = 0;
+let perfAccum = 0;
+let dprAccum = -1.5;
+let lastFps = 60;
+
+function reportPerf() {
+  const info = renderer.info.render;
+  const stats = {
+    fps: Math.round(lastFps),
+    calls: info.calls,
+    tris: info.triangles,
+    visibleChunks: world.cullStats.visibleChunks,
+    highLodChunks: world.cullStats.highLodChunks,
+    totalChunks: world.cullStats.totalChunks,
+    visibleClouds: world.cullStats.visibleClouds,
+    totalClouds: world.cullStats.totalClouds,
+    dpr: currentDpr
+  };
+  window.__perf = stats;
+  hud.updatePerf(stats);
+}
+
 function animate(now) {
   requestAnimationFrame(animate);
+  if (document.hidden) {
+    lastTime = now;
+    return;
+  }
   const dt = Math.min((now - lastTime) / 1000, 0.05);
   lastTime = now;
 
   // Live cinematic orbiting showcase while on the Main Menu
   if (appState === 'menu') {
+    renderer.shadowMap.autoUpdate = true;
     aircraft.syncFromPhysics(physics, dt); // fans spin, strobes blink, smoke clears
-    world.update(dt, physics.position, camera.position); // clouds drift, rain falls, ALSF-2 rabbit runs!
-    world.updatePapi(physics.position);
     cameraRig.updateMenuOrbit(physics.position, dt);
+    camera.updateMatrixWorld();
+    world.update(dt, physics.position, camera.position, camera); // clouds drift, rain falls, culling & LOD!
+    world.updatePapi(physics.position);
     mpUI.tick(dt);
     renderer.render(scene, camera);
-    return;
-  }
-
-  // Solo pause holds physics cleanly in place
-  const freezeSolo = appState === 'paused' && !net.connected;
-
-  if (localRole === 'pilot') {
-    if (!freezeSolo) {
-      const pitch =
-        appState === 'playing'
-          ? (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) -
-            (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0)
-          : 0;
-      const roll =
-        appState === 'playing'
-          ? (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
-            (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0)
-          : 0;
-      const yaw =
-        appState === 'playing' ? (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0) : 0;
-      const throttleDelta =
-        appState === 'playing'
-          ? (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 1 : 0) -
-            (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0)
-          : 0;
-      const trimDelta =
-        appState === 'playing'
-          ? (keys.has('BracketRight') ? 1 : 0) - (keys.has('BracketLeft') ? 1 : 0)
-          : 0;
-      const brakes = appState === 'playing' && (keys.has('Space') || keys.has('KeyB'));
-
-      physics.step(dt, { pitch, roll, yaw, throttleDelta, trimDelta, brakes });
-    }
-
-    aircraft.syncFromPhysics(physics, freezeSolo ? 0 : dt);
-    world.update(freezeSolo ? 0 : dt, physics.position, camera.position);
-    const papi = world.updatePapi(physics.position);
-    cameraRig.update(physics, dt);
-    spotterAvatar.update(dt);
-
-    const snap = physics.getHudSnapshot();
-    hud.update(snap, papi.status, freezeSolo ? 0 : dt, { isSpotter: false, mpConnected: net.connected });
-    audio.update(snap, dt, 0);
-
-    if (snap.rolloutComplete && !sentRolloutComplete) {
-      sentRolloutComplete = true;
-      if (net.connected && snap.touchdownRecord) {
-        net.send('rollout_complete', snap.touchdownRecord);
-      }
-    } else if (!snap.rolloutComplete) {
-      sentRolloutComplete = false;
-    }
-
-    if (net.connected) {
-      planeSendAccum += dt;
-      if (planeSendAccum >= 0.04) {
-        planeSendAccum = 0;
-        net.send('plane', {
-          px: Number(physics.position.x.toFixed(2)),
-          py: Number(physics.position.y.toFixed(2)),
-          pz: Number(physics.position.z.toFixed(2)),
-          vx: Number(physics.velocity.x.toFixed(2)),
-          vy: Number(physics.velocity.y.toFixed(2)),
-          vz: Number(physics.velocity.z.toFixed(2)),
-          qx: Number(physics.quaternion.x.toFixed(4)),
-          qy: Number(physics.quaternion.y.toFixed(4)),
-          qz: Number(physics.quaternion.z.toFixed(4)),
-          qw: Number(physics.quaternion.w.toFixed(4)),
-          n1: Number(physics.engineN1.toFixed(1)),
-          rev: Number(physics.reverseRatio.toFixed(2)),
-          flp: Number(physics.flapAngleDeg.toFixed(1)),
-          spl: Number(physics.spoilersDeployed.toFixed(2)),
-          ri: Number(physics.rollInput.toFixed(2)),
-          pi: Number(physics.pitchInput.toFixed(2)),
-          yi: Number(physics.yawInput.toFixed(2)),
-          gr: Number(physics.gearExtension.toFixed(2)),
-          ns: Number(physics.noseSteerRad.toFixed(2)),
-          nc: Number(physics.noseCompression.toFixed(3)),
-          lc: Number(physics.leftMainCompression.toFixed(3)),
-          rc: Number(physics.rightMainCompression.toFixed(3)),
-          og: physics.onGround ? 1 : 0,
-          gs: Number(physics.groundSpeedMps.toFixed(1)),
-          wf: Number(physics.wingFlex.toFixed(3)),
-          hud: {
-            iasKts: snap.iasKts,
-            gsKts: snap.gsKts,
-            altAglFt: snap.altAglFt,
-            vsFpm: snap.vsFpm,
-            hdgDeg: snap.hdgDeg,
-            thrPct: snap.thrPct,
-            engineN1: snap.engineN1,
-            flapsDeg: snap.flapsDeg,
-            gearDown: snap.gearDown,
-            gearExtension: snap.gearExtension,
-            spoilersDeployed: snap.spoilersDeployed,
-            spoilersArmed: snap.spoilersArmed,
-            brakesOn: snap.brakesOn,
-            reverseActive: snap.reverseActive,
-            onGround: snap.onGround,
-            onRunway: snap.onRunway,
-            stallWarning: snap.stallWarning,
-            sinkRateWarning: snap.sinkRateWarning,
-            gearWarning: snap.gearWarning,
-            goAroundActive: snap.goAroundActive,
-            rolloutComplete: snap.rolloutComplete,
-            crashed: snap.crashed,
-            touchdownRecord: snap.touchdownRecord
-          }
-        });
-      }
-    }
   } else {
-    const lerpRate = 1 - Math.exp(-14 * dt);
-    if (remotePlane.lastRecvTime > 0) {
-      remotePlane.targetPos.addScaledVector(remotePlane.velocity, dt);
-    }
-    remotePlane.position.lerp(remotePlane.targetPos, lerpRate);
-    remotePlane.quaternion.slerp(remotePlane.targetQuat, lerpRate);
+    // Solo pause holds physics & shadow map cleanly in place
+    const freezeSolo = appState === 'paused' && !net.connected;
+    renderer.shadowMap.autoUpdate = !freezeSolo;
 
-    aircraft.syncFromPhysics(remotePlane, dt);
-    world.update(dt, remotePlane.position, camera.position);
-    const papi = world.updatePapi(remotePlane.position);
+    if (localRole === 'pilot') {
+      if (!freezeSolo) {
+        const pitch =
+          appState === 'playing'
+            ? (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0) -
+              (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0)
+            : 0;
+        const roll =
+          appState === 'playing'
+            ? (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+              (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0)
+            : 0;
+        const yaw =
+          appState === 'playing' ? (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0) : 0;
+        const throttleDelta =
+          appState === 'playing'
+            ? (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 1 : 0) -
+              (keys.has('ControlLeft') || keys.has('ControlRight') ? 1 : 0)
+            : 0;
+        const trimDelta =
+          appState === 'playing'
+            ? (keys.has('BracketRight') ? 1 : 0) - (keys.has('BracketLeft') ? 1 : 0)
+            : 0;
+        const brakes = appState === 'playing' && (keys.has('Space') || keys.has('KeyB'));
 
-    spotter.update(dt, appState === 'playing' ? keys : new Set(), remotePlane.position);
-    const distM = spotter.position.distanceTo(remotePlane.position);
+        physics.step(dt, { pitch, roll, yaw, throttleDelta, trimDelta, brakes });
+      }
 
-    hud.update(remotePlane.hud, papi.status, dt, { isSpotter: true, mpConnected: net.connected });
-    audio.update(remotePlane.hud, dt, distM);
+      aircraft.syncFromPhysics(physics, freezeSolo ? 0 : dt);
+      cameraRig.update(physics, dt);
+      camera.updateMatrixWorld();
+      world.update(freezeSolo ? 0 : dt, physics.position, camera.position, camera);
+      const papi = world.updatePapi(physics.position);
+      spotterAvatar.update(dt);
 
-    if (net.connected) {
-      spotterSendAccum += dt;
-      if (spotterSendAccum >= 0.066) {
-        spotterSendAccum = 0;
-        net.send('spotter', spotter.getPose());
+      const snap = physics.getHudSnapshot();
+      hud.update(snap, papi.status, freezeSolo ? 0 : dt, { isSpotter: false, mpConnected: net.connected });
+      audio.update(snap, dt, 0);
+
+      if (snap.rolloutComplete && !sentRolloutComplete) {
+        sentRolloutComplete = true;
+        if (net.connected && snap.touchdownRecord) {
+          net.send('rollout_complete', snap.touchdownRecord);
+        }
+      } else if (!snap.rolloutComplete) {
+        sentRolloutComplete = false;
+      }
+
+      if (net.connected) {
+        planeSendAccum += dt;
+        if (planeSendAccum >= 0.04) {
+          planeSendAccum = 0;
+          net.send('plane', {
+            px: Number(physics.position.x.toFixed(2)),
+            py: Number(physics.position.y.toFixed(2)),
+            pz: Number(physics.position.z.toFixed(2)),
+            vx: Number(physics.velocity.x.toFixed(2)),
+            vy: Number(physics.velocity.y.toFixed(2)),
+            vz: Number(physics.velocity.z.toFixed(2)),
+            qx: Number(physics.quaternion.x.toFixed(4)),
+            qy: Number(physics.quaternion.y.toFixed(4)),
+            qz: Number(physics.quaternion.z.toFixed(4)),
+            qw: Number(physics.quaternion.w.toFixed(4)),
+            n1: Number(physics.engineN1.toFixed(1)),
+            rev: Number(physics.reverseRatio.toFixed(2)),
+            flp: Number(physics.flapAngleDeg.toFixed(1)),
+            spl: Number(physics.spoilersDeployed.toFixed(2)),
+            ri: Number(physics.rollInput.toFixed(2)),
+            pi: Number(physics.pitchInput.toFixed(2)),
+            yi: Number(physics.yawInput.toFixed(2)),
+            gr: Number(physics.gearExtension.toFixed(2)),
+            ns: Number(physics.noseSteerRad.toFixed(2)),
+            nc: Number(physics.noseCompression.toFixed(3)),
+            lc: Number(physics.leftMainCompression.toFixed(3)),
+            rc: Number(physics.rightMainCompression.toFixed(3)),
+            og: physics.onGround ? 1 : 0,
+            gs: Number(physics.groundSpeedMps.toFixed(1)),
+            wf: Number(physics.wingFlex.toFixed(3)),
+            hud: {
+              iasKts: snap.iasKts,
+              gsKts: snap.gsKts,
+              altAglFt: snap.altAglFt,
+              vsFpm: snap.vsFpm,
+              hdgDeg: snap.hdgDeg,
+              thrPct: snap.thrPct,
+              engineN1: snap.engineN1,
+              flapsDeg: snap.flapsDeg,
+              gearDown: snap.gearDown,
+              gearExtension: snap.gearExtension,
+              spoilersDeployed: snap.spoilersDeployed,
+              spoilersArmed: snap.spoilersArmed,
+              brakesOn: snap.brakesOn,
+              reverseActive: snap.reverseActive,
+              onGround: snap.onGround,
+              onRunway: snap.onRunway,
+              stallWarning: snap.stallWarning,
+              sinkRateWarning: snap.sinkRateWarning,
+              gearWarning: snap.gearWarning,
+              goAroundActive: snap.goAroundActive,
+              rolloutComplete: snap.rolloutComplete,
+              crashed: snap.crashed,
+              touchdownRecord: snap.touchdownRecord
+            }
+          });
+        }
+      }
+    } else {
+      const lerpRate = 1 - Math.exp(-14 * dt);
+      if (remotePlane.lastRecvTime > 0) {
+        remotePlane.targetPos.addScaledVector(remotePlane.velocity, dt);
+      }
+      remotePlane.position.lerp(remotePlane.targetPos, lerpRate);
+      remotePlane.quaternion.slerp(remotePlane.targetQuat, lerpRate);
+
+      aircraft.syncFromPhysics(remotePlane, dt);
+      spotter.update(dt, appState === 'playing' ? keys : new Set(), remotePlane.position);
+      camera.updateMatrixWorld();
+      world.update(dt, remotePlane.position, camera.position, camera);
+      const papi = world.updatePapi(remotePlane.position);
+      const distM = spotter.position.distanceTo(remotePlane.position);
+
+      hud.update(remotePlane.hud, papi.status, dt, { isSpotter: true, mpConnected: net.connected });
+      audio.update(remotePlane.hud, dt, distM);
+
+      if (net.connected) {
+        spotterSendAccum += dt;
+        if (spotterSendAccum >= 0.066) {
+          spotterSendAccum = 0;
+          net.send('spotter', spotter.getPose());
+        }
       }
     }
+
+    mpUI.tick(dt);
+    renderer.render(scene, camera);
   }
 
-  mpUI.tick(dt);
-  renderer.render(scene, camera);
+  // Smoothed FPS readout & adaptive DPR scaling
+  perfFrames++;
+  perfAccum += dt;
+  dprAccum += dt;
+  if (perfAccum >= 0.5) {
+    lastFps = perfFrames / perfAccum;
+    perfFrames = 0;
+    perfAccum = 0;
+    reportPerf();
+  }
+  if (dprAccum >= 1.5 && appState !== 'paused') {
+    dprAccum = 0;
+    if (lastFps < 42 && currentDpr > minDpr + 0.01) {
+      currentDpr = Math.max(minDpr, Number((currentDpr - 0.15).toFixed(2)));
+      syncCanvasSize();
+    } else if (lastFps > 56 && currentDpr < maxDpr - 0.01) {
+      currentDpr = Math.min(maxDpr, Number((currentDpr + 0.1).toFixed(2)));
+      syncCanvasSize();
+    }
+  }
 }
 
 // Initial frame
 aircraft.syncFromPhysics(physics, 0.016);
-world.update(0.016, physics.position);
-world.updatePapi(physics.position);
 if (appState === 'menu') {
   cameraRig.updateMenuOrbit(physics.position, 0.016);
 } else if (localRole === 'pilot') {
@@ -772,6 +835,10 @@ if (appState === 'menu') {
 } else {
   spotter.update(0.016, keys, physics.position);
 }
+camera.updateMatrixWorld();
+world.update(0.016, physics.position, camera.position, camera);
+world.updatePapi(physics.position);
 renderer.render(scene, camera);
+reportPerf();
 
 requestAnimationFrame(animate);

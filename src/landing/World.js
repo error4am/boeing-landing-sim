@@ -270,97 +270,8 @@ function createMacroCountrysideTexture() {
 }
 
 /**
- * Paired asphalt diffuse, bump & roughness maps so golden afternoon sunlight
- * glints realistically off worn rubber tracks and weathered pavement.
+ * Paired asphalt diffuse, bump & roughness maps live in PbrMaps.js (createAsphaltPbrMaps).
  */
-function createAsphaltMaps() {
-  const size = 512;
-  const diffCanvas = document.createElement('canvas');
-  const bumpCanvas = document.createElement('canvas');
-  const roughCanvas = document.createElement('canvas');
-  diffCanvas.width = bumpCanvas.width = roughCanvas.width = size;
-  diffCanvas.height = bumpCanvas.height = roughCanvas.height = size;
-
-  const dCtx = diffCanvas.getContext('2d');
-  const bCtx = bumpCanvas.getContext('2d');
-  const rCtx = roughCanvas.getContext('2d');
-
-  dCtx.fillStyle = '#32363d';
-  dCtx.fillRect(0, 0, size, size);
-  bCtx.fillStyle = '#808080';
-  bCtx.fillRect(0, 0, size, size);
-  rCtx.fillStyle = '#d4d4d4';
-  rCtx.fillRect(0, 0, size, size);
-
-  const dImg = dCtx.getImageData(0, 0, size, size);
-  const bImg = bCtx.getImageData(0, 0, size, size);
-  const rImg = rCtx.getImageData(0, 0, size, size);
-  const dd = dImg.data;
-  const bd = bImg.data;
-  const rd = rImg.data;
-
-  const asphaltNoise = createNoise(4242);
-  let seed = 4242;
-  const rand = () => {
-    seed = (seed * 48271) % 2147483647;
-    return (seed - 1) / 2147483646;
-  };
-
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const i = (y * size + x) * 4;
-      const agg = (rand() - 0.5) * 32;
-      // Seamless periodic-ish multi-octave weathering stains on asphalt
-      const stain = asphaltNoise.fbm2D((x / size) * 6.0, (y / size) * 6.0, { octaves: 3 }) * 22;
-      const v = agg + stain;
-      dd[i] = Math.max(0, Math.min(255, dd[i] + v));
-      dd[i + 1] = Math.max(0, Math.min(255, dd[i + 1] + v));
-      dd[i + 2] = Math.max(0, Math.min(255, dd[i + 2] + v * 1.04));
-
-      const bv = Math.max(0, Math.min(255, 128 + agg * 2.1 + stain * 0.9));
-      bd[i] = bd[i + 1] = bd[i + 2] = bv;
-
-      const rv = Math.max(125, Math.min(248, 210 - stain * 2.6));
-      rd[i] = rd[i + 1] = rd[i + 2] = rv;
-    }
-  }
-  dCtx.putImageData(dImg, 0, 0);
-  bCtx.putImageData(bImg, 0, 0);
-  rCtx.putImageData(rImg, 0, 0);
-
-  // Subtle paving lane seams & tar crack lines
-  for (let x = 0; x < size; x += 64) {
-    dCtx.fillStyle = x % 128 === 0 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.06)';
-    dCtx.fillRect(x, 0, 32, size);
-    dCtx.fillStyle = 'rgba(18,20,24,0.35)';
-    dCtx.fillRect(x, 0, 2, size);
-    rCtx.fillStyle = 'rgba(120,120,120,0.32)';
-    rCtx.fillRect(x, 0, 3, size);
-  }
-  // Subtle horizontal concrete/asphalt expansion joints
-  for (let y = 0; y < size; y += 128) {
-    dCtx.fillStyle = 'rgba(14,16,20,0.28)';
-    dCtx.fillRect(0, y, size, 2);
-    bCtx.fillStyle = 'rgba(40,40,40,0.5)';
-    bCtx.fillRect(0, y, size, 3);
-  }
-
-  const wrap = (canvas, isColor) => {
-    const tex = new THREE.CanvasTexture(canvas);
-    if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(3, 130);
-    tex.anisotropy = 8;
-    return tex;
-  };
-
-  return {
-    map: wrap(diffCanvas, true),
-    bumpMap: wrap(bumpCanvas, false),
-    roughnessMap: wrap(roughCanvas, false)
-  };
-}
 
 function createRunwayNumberTexture(text) {
   const canvas = document.createElement('canvas');
@@ -531,6 +442,14 @@ const ENV_CONFIG = {
   }
 };
 
+const TERRAIN_SIZE = 16000;
+const TERRAIN_HALF = 8000;
+const CHUNK_GRID = 8;
+const CHUNK_SIZE = TERRAIN_SIZE / CHUNK_GRID; // 2000m per chunk
+const HIGH_SEGS = 32;
+const LOW_SEGS = 8;
+const SKIRT_DEPTH = 18;
+
 export class LandingWorld {
   constructor(scene) {
     this.scene = scene;
@@ -541,16 +460,20 @@ export class LandingWorld {
     this.sunOffset = this.sunDir.clone().multiplyScalar(280);
 
     this.glowTex = createGlowTexture();
-    this.cloudGroups = [];
-    this.cloudMats = [];
+    this.skyMesh = null;
+    this.cloudMat = null;
+    this.cloudCount = 0;
     this.haloEntries = [];
+    this._staticHalos = [];
+    this.haloPointsMat = null;
     this.rabbitSprites = [];
     this.rabbitTimer = 0;
     this.skyTime = 0;
     this.skyUniforms = null;
     this.envId = 'golden';
     this.envRT = null;
-    this.terrainMesh = null;
+    this.terrainGroup = null;
+    this.terrainChunks = [];
     this.terrainMat = null;
     this.terrainMacroTex = null;
     this.rwyMat = null;
@@ -558,6 +481,16 @@ export class LandingWorld {
     this.shoulderMat = null;
     this.rainLines = null;
     this.rainPositions = null;
+    this._frustum = new THREE.Frustum();
+    this._projScreen = new THREE.Matrix4();
+    this._tmpSphere = new THREE.Sphere();
+    this.cullStats = {
+      visibleChunks: 0,
+      highLodChunks: 0,
+      totalChunks: CHUNK_GRID * CHUNK_GRID,
+      visibleClouds: 0,
+      totalClouds: 0
+    };
     this.terrainShaderUniforms = {
       uSeedOffset: { value: this._seedToOffset(activeTerrainSeed) },
       uSunDir: { value: this.sunDir },
@@ -574,6 +507,15 @@ export class LandingWorld {
     this._buildRunwayLights();
     this._buildApproachLights();
     this._buildPapi();
+    this._finalizeStaticHalos();
+  }
+
+  setViewportScale(height, pixelRatio, fovDeg) {
+    if (!this.haloPointsMat) return;
+    const fovRad = (fovDeg * Math.PI) / 180;
+    const projScale = (height * pixelRatio) / (2 * Math.tan(fovRad * 0.5));
+    this.haloPointsMat.uniforms.uProjScale.value = projScale;
+    this.haloPointsMat.uniforms.uPixelRatio.value = pixelRatio;
   }
 
   _seedToOffset(seed) {
@@ -669,13 +611,23 @@ export class LandingWorld {
     this.skyFill.color.setHex(cfg.fillColor);
     this.skyFill.intensity = cfg.fillIntensity;
 
-    for (const c of this.cloudMats) {
-      c.mat.color.setHex(cfg.cloudColor);
-      c.mat.opacity = Math.min(0.95, c.baseOpacity * cfg.cloudOpacityMult);
+    if (this.cloudMat) {
+      this.cloudMat.uniforms.uColor.value.setHex(cfg.cloudColor);
+      this.cloudMat.uniforms.uOpacityMult.value = cfg.cloudOpacityMult;
+      this.cloudMat.uniforms.uFogColor.value.setHex(cfg.fogColor);
+      this.cloudMat.uniforms.uFogDensity.value = cfg.fogDensity;
+      this.cloudMat.uniforms.uMaxDist.value = cfg.rain ? 5600.0 : 13500.0;
     }
 
     for (const h of this.haloEntries) {
       h.sprite.scale.setScalar(h.baseScale * cfg.haloMult);
+    }
+
+    if (this.haloPointsMat) {
+      this.haloPointsMat.uniforms.uHaloMult.value = cfg.haloMult;
+      this.haloPointsMat.uniforms.uFogColor.value.setHex(cfg.fogColor);
+      this.haloPointsMat.uniforms.uFogDensity.value = cfg.fogDensity;
+      this.haloPointsMat.uniforms.uMaxDist.value = cfg.rain ? 5200.0 : 12000.0;
     }
 
     // Wet-runway specular reflections over existing PBR normal & roughness maps
@@ -707,7 +659,7 @@ export class LandingWorld {
   _buildSky() {
     this.scene.fog = new THREE.FogExp2(0xd8e2ea, 0.000115);
 
-    const skyGeo = new THREE.SphereGeometry(11500, 48, 28);
+    const skyGeo = new THREE.SphereGeometry(4000, 36, 20);
     this.skyUniforms = {
       topColor: { value: new THREE.Color(0x1f5ca8) },
       midColor: { value: new THREE.Color(0x69a4dc) },
@@ -721,13 +673,13 @@ export class LandingWorld {
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
+      depthTest: false,
       uniforms: this.skyUniforms,
       vertexShader: `
-        varying vec3 vWorldPos;
+        varying vec3 vDir;
         void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
-          gl_Position = projectionMatrix * viewMatrix * wp;
+          vDir = normalize(position);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         }
       `,
       fragmentShader: `
@@ -739,7 +691,7 @@ export class LandingWorld {
         uniform float uTime;
         uniform float uStarIntensity;
         uniform float uOvercast;
-        varying vec3 vWorldPos;
+        varying vec3 vDir;
 
         float sHash(vec2 p) {
           return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -767,7 +719,7 @@ export class LandingWorld {
         }
 
         void main() {
-          vec3 dir = normalize(vWorldPos);
+          vec3 dir = normalize(vDir);
           float h = clamp(dir.y, 0.0, 1.0);
           vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.24, h));
           col = mix(col, topColor, smoothstep(0.20, 0.85, h));
@@ -822,6 +774,9 @@ export class LandingWorld {
       `
     });
     const sky = new THREE.Mesh(skyGeo, skyMat);
+    sky.renderOrder = -1000;
+    sky.frustumCulled = false;
+    this.skyMesh = sky;
     this.scene.add(sky);
   }
 
@@ -891,95 +846,324 @@ export class LandingWorld {
       return (seed - 1) / 2147483646;
     };
 
+    const centers = [];
+    const scales = [];
+    const speeds = [];
+    const opacities = [];
+
     const count = 42;
     for (let i = 0; i < count; i++) {
-      const group = new THREE.Group();
-      const x = (rand() - 0.5) * 11500;
-      const y = 980 + rand() * 820;
-      const z = (rand() - 0.5) * 11500 - 1000;
-      group.position.set(x, y, z);
+      const gx = (rand() - 0.5) * 11500;
+      const gy = 980 + rand() * 820;
+      const gz = (rand() - 0.5) * 11500 - 1000;
+      const speed = 6 + rand() * 8;
 
       const puffCount = 3 + Math.floor(rand() * 4);
       for (let p = 0; p < puffCount; p++) {
-        const baseOpacity = 0.72 + rand() * 0.18;
-        const mat = new THREE.SpriteMaterial({
-          map: cloudTex,
-          color: 0xffffff,
-          transparent: true,
-          opacity: baseOpacity,
-          depthWrite: false
-        });
-        this.cloudMats.push({ mat, baseOpacity });
-        const sp = new THREE.Sprite(mat);
         const w = 380 + rand() * 440;
         const h = w * (0.34 + rand() * 0.14);
-        sp.scale.set(w, h, 1);
-        sp.position.set(
-          (rand() - 0.5) * 420,
-          (rand() - 0.5) * 90,
-          (rand() - 0.5) * 260
-        );
-        group.add(sp);
-      }
+        const px = gx + (rand() - 0.5) * 420;
+        const py = gy + (rand() - 0.5) * 90;
+        const pz = gz + (rand() - 0.5) * 260;
+        const baseOpacity = 0.72 + rand() * 0.18;
 
-      this.scene.add(group);
-      this.cloudGroups.push({ group, speed: 6 + rand() * 8 });
+        centers.push(px, py, pz);
+        scales.push(w, h);
+        speeds.push(speed);
+        opacities.push(baseOpacity);
+      }
     }
+
+    const totalPuffs = speeds.length;
+    const baseQuad = new THREE.PlaneGeometry(1, 1);
+    const instGeo = new THREE.InstancedBufferGeometry();
+    instGeo.index = baseQuad.index;
+    instGeo.attributes.position = baseQuad.attributes.position;
+    instGeo.attributes.uv = baseQuad.attributes.uv;
+    instGeo.setAttribute('aCenter', new THREE.InstancedBufferAttribute(new Float32Array(centers), 3));
+    instGeo.setAttribute('aScale', new THREE.InstancedBufferAttribute(new Float32Array(scales), 2));
+    instGeo.setAttribute('aSpeed', new THREE.InstancedBufferAttribute(new Float32Array(speeds), 1));
+    instGeo.setAttribute('aOpacity', new THREE.InstancedBufferAttribute(new Float32Array(opacities), 1));
+    instGeo.instanceCount = totalPuffs;
+
+    const cfg = ENV_CONFIG[this.envId] || ENV_CONFIG.golden;
+    const cloudMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uMap: { value: cloudTex },
+        uTime: { value: 0 },
+        uColor: { value: new THREE.Color(cfg.cloudColor) },
+        uOpacityMult: { value: cfg.cloudOpacityMult },
+        uFogColor: { value: new THREE.Color(cfg.fogColor) },
+        uFogDensity: { value: cfg.fogDensity },
+        uMaxDist: { value: cfg.rain ? 5600.0 : 13500.0 }
+      },
+      vertexShader: `
+        attribute vec3 aCenter;
+        attribute vec2 aScale;
+        attribute float aSpeed;
+        attribute float aOpacity;
+        uniform float uTime;
+        uniform float uOpacityMult;
+        uniform float uFogDensity;
+        uniform float uMaxDist;
+        varying vec2 vUv;
+        varying float vOpacity;
+        varying float vFogFactor;
+        void main() {
+          vUv = uv;
+          float wx = mod(aCenter.x + uTime * aSpeed + 6200.0, 12400.0) - 6200.0;
+          vec3 worldCenter = vec3(wx, aCenter.y, aCenter.z);
+          float dist = length(worldCenter - cameraPosition);
+          if (dist > uMaxDist) {
+            vOpacity = 0.0;
+            vFogFactor = 1.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+          vec4 mvCenter = viewMatrix * vec4(worldCenter, 1.0);
+          mvCenter.xy += position.xy * aScale;
+          gl_Position = projectionMatrix * mvCenter;
+          vOpacity = min(0.95, aOpacity * uOpacityMult);
+          vFogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        uniform vec3 uColor;
+        uniform vec3 uFogColor;
+        varying vec2 vUv;
+        varying float vOpacity;
+        varying float vFogFactor;
+        void main() {
+          vec4 tex = texture2D(uMap, vUv);
+          float alpha = tex.a * vOpacity;
+          if (alpha < 0.01) discard;
+          vec3 col = mix(tex.rgb * uColor, uFogColor, clamp(vFogFactor, 0.0, 1.0));
+          gl_FragColor = vec4(col, alpha);
+        }
+      `
+    });
+
+    const cloudMesh = new THREE.Mesh(instGeo, cloudMat);
+    cloudMesh.frustumCulled = false;
+    cloudMesh.renderOrder = 2;
+    this.cloudMat = cloudMat;
+    this.cloudCount = count;
+    this.cullStats.totalClouds = count;
+    this.scene.add(cloudMesh);
   }
 
-  _createTerrainGeometry() {
-    const size = 16000;
-    const segs = 260;
-    const geo = new THREE.PlaneGeometry(size, size, segs, segs);
-    geo.rotateX(-Math.PI / 2);
+  _buildChunkGeo(heights, stride, segs, stepMult, x0, z0, cx, cz) {
+    const highStep = CHUNK_SIZE / HIGH_SEGS;
+    const cols = segs + 1;
+    const gridCount = cols * cols;
+    const skirtVerts = cols * 2 * 4;
+    const totalVerts = gridCount + skirtVerts;
 
-    const pos = geo.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const z = pos.getZ(i);
-      pos.setY(i, getTerrainHeight(x, z));
-    }
-    geo.computeVertexNormals();
+    const positions = new Float32Array(totalVerts * 3);
+    const normals = new Float32Array(totalVerts * 3);
+    const uvs = new Float32Array(totalVerts * 2);
+    const colors = new Float32Array(totalVerts * 3);
 
-    // Slope- & elevation-aware vertex shading for rich green valleys & pine-olive crests
-    const nrm = geo.attributes.normal;
-    const colors = new Float32Array(pos.count * 3);
+    const gridTris = segs * segs * 2;
+    const skirtTris = segs * 2 * 4;
+    const indices = new Uint32Array((gridTris + skirtTris) * 3);
+
     const valleyCol = new THREE.Color(0x9fb488);
     const slopeCol = new THREE.Color(0x88a472);
     const ridgeCol = new THREE.Color(0x5e7655);
     const steepCol = new THREE.Color(0x74775c);
     const c = new THREE.Color();
 
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const z = pos.getZ(i);
-      const y = pos.getY(i);
-      const ny = nrm.getY(i);
-      const slope = Math.max(0, Math.min(1, (1 - ny) * 5.2));
+    const hAt = (hx, hz) => heights[hz * stride + hx];
 
-      if (y < 45) {
-        c.lerpColors(valleyCol, slopeCol, y / 45);
-      } else {
-        c.lerpColors(slopeCol, ridgeCol, Math.min(1, (y - 45) / 160));
+    let vIdx = 0;
+    for (let iz = 0; iz <= segs; iz++) {
+      const hz = iz * stepMult + 1;
+      const wz = z0 + iz * stepMult * highStep;
+      const vUv = 1 - (wz + TERRAIN_HALF) / TERRAIN_SIZE;
+      for (let ix = 0; ix <= segs; ix++) {
+        const hx = ix * stepMult + 1;
+        const wx = x0 + ix * stepMult * highStep;
+        const y = hAt(hx, hz);
+
+        const dhdx = (hAt(hx + 1, hz) - hAt(hx - 1, hz)) / (2 * highStep);
+        const dhdz = (hAt(hx, hz + 1) - hAt(hx, hz - 1)) / (2 * highStep);
+        let nx = -dhdx;
+        let ny = 1;
+        let nz = -dhdz;
+        const nLen = Math.hypot(nx, ny, nz) || 1;
+        nx /= nLen;
+        ny /= nLen;
+        nz /= nLen;
+
+        const slope = Math.max(0, Math.min(1, (1 - ny) * 5.2));
+        if (y < 45) {
+          c.lerpColors(valleyCol, slopeCol, y / 45);
+        } else {
+          c.lerpColors(slopeCol, ridgeCol, Math.min(1, (y - 45) / 160));
+        }
+        if (slope > 0.05) {
+          c.lerp(steepCol, slope * 0.55);
+        }
+        if (Math.abs(wx) < 130 && wz < 160 && wz > -3120) {
+          c.multiplyScalar(1.06);
+        }
+
+        const p3 = vIdx * 3;
+        positions[p3] = wx - cx;
+        positions[p3 + 1] = y;
+        positions[p3 + 2] = wz - cz;
+        normals[p3] = nx;
+        normals[p3 + 1] = ny;
+        normals[p3 + 2] = nz;
+        colors[p3] = c.r;
+        colors[p3 + 1] = c.g;
+        colors[p3 + 2] = c.b;
+        const p2 = vIdx * 2;
+        uvs[p2] = (wx + TERRAIN_HALF) / TERRAIN_SIZE;
+        uvs[p2 + 1] = vUv;
+        vIdx++;
       }
-      if (slope > 0.05) {
-        c.lerp(steepCol, slope * 0.55);
-      }
-      // Subtle brighten right around the mowed airfield strip
-      if (Math.abs(x) < 130 && z < 160 && z > -3120) {
-        c.multiplyScalar(1.06);
-      }
-      colors[i * 3] = c.r;
-      colors[i * 3 + 1] = c.g;
-      colors[i * 3 + 2] = c.b;
     }
 
+    let iPtr = 0;
+    for (let iz = 0; iz < segs; iz++) {
+      for (let ix = 0; ix < segs; ix++) {
+        const a = iz * cols + ix;
+        const b = a + 1;
+        const cIdx = a + cols;
+        const d = cIdx + 1;
+        indices[iPtr++] = a;
+        indices[iPtr++] = cIdx;
+        indices[iPtr++] = b;
+        indices[iPtr++] = b;
+        indices[iPtr++] = cIdx;
+        indices[iPtr++] = d;
+      }
+    }
+
+    // Perimeter skirts eliminate cracks between adjacent 32x32 HIGH and 8x8 LOW LOD chunks
+    const addSkirt = (getSrcIdx, flip) => {
+      const startTop = vIdx;
+      for (let k = 0; k < cols; k++) {
+        const src = getSrcIdx(k);
+        const s3 = src * 3;
+        const s2 = src * 2;
+        const t3 = vIdx * 3;
+        const t2 = vIdx * 2;
+        positions[t3] = positions[s3];
+        positions[t3 + 1] = positions[s3 + 1];
+        positions[t3 + 2] = positions[s3 + 2];
+        normals[t3] = normals[s3];
+        normals[t3 + 1] = normals[s3 + 1];
+        normals[t3 + 2] = normals[s3 + 2];
+        colors[t3] = colors[s3];
+        colors[t3 + 1] = colors[s3 + 1];
+        colors[t3 + 2] = colors[s3 + 2];
+        uvs[t2] = uvs[s2];
+        uvs[t2 + 1] = uvs[s2 + 1];
+        vIdx++;
+
+        const b3 = vIdx * 3;
+        const b2 = vIdx * 2;
+        positions[b3] = positions[s3];
+        positions[b3 + 1] = positions[s3 + 1] - SKIRT_DEPTH;
+        positions[b3 + 2] = positions[s3 + 2];
+        normals[b3] = normals[s3];
+        normals[b3 + 1] = normals[s3 + 1];
+        normals[b3 + 2] = normals[s3 + 2];
+        colors[b3] = colors[s3];
+        colors[b3 + 1] = colors[s3 + 1];
+        colors[b3 + 2] = colors[s3 + 2];
+        uvs[b2] = uvs[s2];
+        uvs[b2 + 1] = uvs[s2 + 1];
+        vIdx++;
+      }
+      for (let k = 0; k < segs; k++) {
+        const t0 = startTop + k * 2;
+        const b0 = t0 + 1;
+        const t1 = t0 + 2;
+        const b1 = t0 + 3;
+        if (flip) {
+          indices[iPtr++] = t0;
+          indices[iPtr++] = t1;
+          indices[iPtr++] = b0;
+          indices[iPtr++] = b0;
+          indices[iPtr++] = t1;
+          indices[iPtr++] = b1;
+        } else {
+          indices[iPtr++] = t0;
+          indices[iPtr++] = b0;
+          indices[iPtr++] = t1;
+          indices[iPtr++] = t1;
+          indices[iPtr++] = b0;
+          indices[iPtr++] = b1;
+        }
+      }
+    };
+
+    addSkirt((k) => k, true); // North edge (iz = 0)
+    addSkirt((k) => segs * cols + k, false); // South edge (iz = segs)
+    addSkirt((k) => k * cols, false); // West edge (ix = 0)
+    addSkirt((k) => k * cols + segs, true); // East edge (ix = segs)
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setIndex(new THREE.BufferAttribute(indices, 1));
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
     return geo;
   }
 
+  _createTerrainChunks() {
+    const stride = HIGH_SEGS + 3;
+    const heights = new Float32Array(stride * stride);
+    const highStep = CHUNK_SIZE / HIGH_SEGS;
+    const chunks = [];
+
+    for (let gz = 0; gz < CHUNK_GRID; gz++) {
+      const z0 = -TERRAIN_HALF + gz * CHUNK_SIZE;
+      const cz = z0 + CHUNK_SIZE * 0.5;
+      for (let gx = 0; gx < CHUNK_GRID; gx++) {
+        const x0 = -TERRAIN_HALF + gx * CHUNK_SIZE;
+        const cx = x0 + CHUNK_SIZE * 0.5;
+
+        // Sample 1-cell padded halo once for both HIGH and LOW LOD chunks & seamless normals
+        for (let hz = 0; hz < stride; hz++) {
+          const wz = z0 + (hz - 1) * highStep;
+          const row = hz * stride;
+          for (let hx = 0; hx < stride; hx++) {
+            const wx = x0 + (hx - 1) * highStep;
+            heights[row + hx] = getTerrainHeight(wx, wz);
+          }
+        }
+
+        const highGeo = this._buildChunkGeo(heights, stride, HIGH_SEGS, 1, x0, z0, cx, cz);
+        const lowGeo = this._buildChunkGeo(heights, stride, LOW_SEGS, HIGH_SEGS / LOW_SEGS, x0, z0, cx, cz);
+
+        const mesh = new THREE.Mesh(highGeo, this.terrainMat);
+        mesh.position.set(cx, 0, cz);
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = true;
+        this.terrainGroup.add(mesh);
+
+        const worldBox = highGeo.boundingBox.clone().translate(mesh.position);
+        chunks.push({ mesh, highGeo, lowGeo, worldBox, cx, cz });
+      }
+    }
+
+    this.terrainChunks = chunks;
+    this.cullStats.totalChunks = chunks.length;
+  }
+
   _buildTerrain() {
-    const geo = this._createTerrainGeometry();
     const macroTex = createMacroCountrysideTexture();
     const grassPbr = createGrassDetailMaps(512);
     this.terrainMacroTex = macroTex;
@@ -995,8 +1179,8 @@ export class LandingWorld {
     uniforms.uDetailNormalMap.value = grassPbr.normalMap;
     uniforms.uDetailRoughnessMap.value = grassPbr.roughnessMap;
 
-    // Multi-octave GLSL 2D Gradient FBM + world-space Sobel PBR normal mapping
-    // + calibrated dual-scale roughness mapping & steep-slope stratification.
+    // Distance-gated multi-octave GLSL 2D Gradient FBM + world-space Sobel PBR normal
+    // mapping + calibrated roughness mapping & steep-slope stratification.
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uSeedOffset = uniforms.uSeedOffset;
       shader.uniforms.uSunDir = uniforms.uSunDir;
@@ -1042,6 +1226,12 @@ export class LandingWorld {
              float d = dot(gHash2(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
              return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
            }
+           float gFbm2(vec2 p) {
+             float v = 0.5 * gNoise(p);
+             mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+             v += 0.25 * gNoise(rot * p * 2.03 + vec2(1.3, 7.1));
+             return v;
+           }
            float gFbm(vec2 p) {
              float v = 0.0;
              float a = 0.5;
@@ -1057,44 +1247,42 @@ export class LandingWorld {
         .replace(
           '#include <map_fragment>',
           `#include <map_fragment>
-           vec2 wp = vTerrainWorld.xz + uSeedOffset;
-           float distCam = length(vTerrainWorld.xz - cameraPosition.xz);
-           float nearMask = 1.0 - smoothstep(160.0, 1900.0, distCam);
+           vec2 _tWp = vTerrainWorld.xz + uSeedOffset;
+           float _tDistCam = length(vTerrainWorld.xz - cameraPosition.xz);
+           float nearMask = 1.0 - smoothstep(160.0, 1900.0, _tDistCam);
 
-           // Domain-warped organic meadow & pasture FBM variation
-           vec2 warp = vec2(gFbm(wp * 0.0022), gFbm(wp * 0.0022 + vec2(5.2, 1.3)));
-           float nMacro = gFbm(wp * 0.0038 + warp * 0.65);
-           float nMed = gFbm(wp * 0.024);
-           float nFine = gNoise(wp * 0.36);
+           // Domain-warped organic meadow & pasture FBM (2-octave warp cuts GPU cost in half)
+           vec2 warp = vec2(gFbm2(_tWp * 0.0022), gFbm2(_tWp * 0.0022 + vec2(5.2, 1.3)));
+           float _tMacro = gFbm(_tWp * 0.0038 + warp * 0.65);
+           float nMed = _tDistCam < 4200.0 ? gFbm(_tWp * 0.024) : 0.0;
+           float nFine = _tDistCam < 1900.0 ? gNoise(_tWp * 0.36) : 0.0;
 
-           float detail = nMacro * 0.24 + nMed * 0.16 * (0.35 + 0.65 * nearMask) + nFine * 0.10 * nearMask;
+           float detail = _tMacro * 0.24 + nMed * 0.16 * (0.35 + 0.65 * nearMask) + nFine * 0.10 * nearMask;
            diffuseColor.rgb *= (1.0 + detail);
 
            // Sunlit golden-sage meadow patches vs cool deep-emerald hollows
-           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.10, 1.04, 0.85), smoothstep(0.10, 0.45, nMacro) * 0.32);
-           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.84, 0.94, 0.86), smoothstep(-0.45, -0.10, nMacro) * 0.28);
+           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.10, 1.04, 0.85), smoothstep(0.10, 0.45, _tMacro) * 0.32);
+           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.84, 0.94, 0.86), smoothstep(-0.45, -0.10, _tMacro) * 0.28);
 
-           // Steep-slope earthy stratification on hillsides & ridges
+           // Steep-slope earthy stratification (skipped completely on flat valley plains)
            float slope = clamp(1.0 - vTerrainNormal.y, 0.0, 1.0);
-           float strata = gNoise(vec2(vTerrainWorld.y * 0.14, nMacro * 3.0));
-           vec3 rockTint = vec3(0.32, 0.33, 0.27) * (0.9 + 0.2 * strata);
-           diffuseColor.rgb = mix(diffuseColor.rgb, rockTint, smoothstep(0.08, 0.32, slope) * 0.68);`
+           if (slope > 0.06) {
+             float strata = gNoise(vec2(vTerrainWorld.y * 0.14, _tMacro * 3.0));
+             vec3 rockTint = vec3(0.32, 0.33, 0.27) * (0.9 + 0.2 * strata);
+             diffuseColor.rgb = mix(diffuseColor.rgb, rockTint, smoothstep(0.08, 0.32, slope) * 0.68);
+           }`
         )
         .replace(
           '#include <normal_fragment_maps>',
           `#include <normal_fragment_maps>
-           {
+           if (_tDistCam < 4200.0) {
              vec3 wN = normalize(vTerrainNormal);
              vec3 wT = normalize(vec3(1.0, 0.0, 0.0) - wN * wN.x);
              vec3 wB = normalize(cross(wN, wT));
 
-             vec2 wpN = vTerrainWorld.xz + uSeedOffset;
-             float dCamN = length(vTerrainWorld.xz - cameraPosition.xz);
-             float nearN = 1.0 - smoothstep(140.0, 1800.0, dCamN);
-
-             // Dual-scale world-space Sobel grass normal map transformed cleanly into view space
-             vec3 nMid = texture2D(uDetailNormalMap, wpN * 0.018).xyz * 2.0 - 1.0;
-             vec3 nClose = texture2D(uDetailNormalMap, wpN * 0.145).xyz * 2.0 - 1.0;
+             float nearN = 1.0 - smoothstep(140.0, 1800.0, _tDistCam);
+             vec3 nMid = texture2D(uDetailNormalMap, _tWp * 0.018).xyz * 2.0 - 1.0;
+             vec3 nClose = _tDistCam < 1800.0 ? (texture2D(uDetailNormalMap, _tWp * 0.145).xyz * 2.0 - 1.0) : vec3(0.0, 0.0, 1.0);
              vec3 tsN = normalize(vec3(
                (nMid.x * 0.55 + nClose.x * 0.95 * nearN) * 0.85,
                (nMid.y * 0.55 + nClose.y * 0.95 * nearN) * 0.85,
@@ -1109,33 +1297,33 @@ export class LandingWorld {
           '#include <roughnessmap_fragment>',
           `#include <roughnessmap_fragment>
            {
-             vec2 wpR = vTerrainWorld.xz + uSeedOffset;
-             float rMid = texture2D(uDetailRoughnessMap, wpR * 0.018).g;
-             float rClose = texture2D(uDetailRoughnessMap, wpR * 0.145).g;
-             float rFbm = gFbm(wpR * 0.012);
-             roughnessFactor = clamp(mix(rMid, rClose, 0.55) + rFbm * 0.14 - 0.05, 0.68, 1.0);
+             float rMid = texture2D(uDetailRoughnessMap, _tWp * 0.018).g;
+             float rClose = _tDistCam < 1800.0 ? texture2D(uDetailRoughnessMap, _tWp * 0.145).g : rMid;
+             roughnessFactor = clamp(mix(rMid, rClose, 0.55) + _tMacro * 0.14 - 0.05, 0.68, 1.0);
            }`
         );
     };
 
-    const terrain = new THREE.Mesh(geo, mat);
-    terrain.receiveShadow = true;
-    this.terrainMesh = terrain;
     this.terrainMat = mat;
-    this.scene.add(terrain);
+    this.terrainGroup = new THREE.Group();
+    this.scene.add(this.terrainGroup);
+    this._createTerrainChunks();
   }
 
   /**
-   * Live-rebuilds the procedural green terrain heightfield & meadow map
+   * Live-rebuilds the chunked procedural green terrain heightfield & meadow map
    * when a new terrain seed is chosen or synced in multiplayer.
    */
   rebuildTerrain(seed) {
     setTerrainSeed(seed);
-    if (!this.terrainMesh) return;
+    if (!this.terrainGroup) return;
 
-    const oldGeo = this.terrainMesh.geometry;
-    this.terrainMesh.geometry = this._createTerrainGeometry();
-    oldGeo.dispose();
+    for (const chunk of this.terrainChunks) {
+      this.terrainGroup.remove(chunk.mesh);
+      chunk.highGeo.dispose();
+      chunk.lowGeo.dispose();
+    }
+    this._createTerrainChunks();
 
     const oldTex = this.terrainMacroTex;
     const newTex = createMacroCountrysideTexture();
@@ -1166,16 +1354,24 @@ export class LandingWorld {
     gravel.receiveShadow = true;
     this.scene.add(gravel);
 
-    // Paved asphalt shoulder / blast pad perimeter with normal + roughness maps
-    const shoulderMaps = createAsphaltPbrMaps(512, [4, 140]);
+    // Main weathered asphalt runway surface with true Sobel PBR normal + roughness maps
+    const asphaltMaps = createAsphaltPbrMaps(512, [3, 130]);
+
+    // Paved asphalt shoulder / blast pad perimeter reusing shared canvas textures (saves startup time)
+    const cloneRepeat = (tex, rx, ry) => {
+      const c = tex.clone();
+      c.repeat.set(rx, ry);
+      c.needsUpdate = true;
+      return c;
+    };
     const shoulderGeo = new THREE.PlaneGeometry(shoulderWidth, length + 140);
     shoulderGeo.rotateX(-Math.PI / 2);
     const shoulderMat = new THREE.MeshStandardMaterial({
       color: 0x9aa2ad,
-      map: shoulderMaps.map,
-      normalMap: shoulderMaps.normalMap,
+      map: cloneRepeat(asphaltMaps.map, 4, 140),
+      normalMap: cloneRepeat(asphaltMaps.normalMap, 4, 140),
       normalScale: new THREE.Vector2(0.75, 0.75),
-      roughnessMap: shoulderMaps.roughnessMap,
+      roughnessMap: cloneRepeat(asphaltMaps.roughnessMap, 4, 140),
       roughness: 1.0,
       metalness: 0.02,
       polygonOffset: true,
@@ -1188,8 +1384,6 @@ export class LandingWorld {
     this.shoulderMat = shoulderMat;
     this.scene.add(shoulder);
 
-    // Main weathered asphalt runway surface with true Sobel PBR normal + roughness maps
-    const asphaltMaps = createAsphaltPbrMaps(512, [3, 130]);
     const rwyGeo = new THREE.PlaneGeometry(width, length);
     rwyGeo.rotateX(-Math.PI / 2);
     const rwyMat = new THREE.MeshStandardMaterial({
@@ -1264,13 +1458,23 @@ export class LandingWorld {
       polygonOffsetUnits: -6
     });
 
+    // Batch all white runway paint rectangles into ONE single merged draw call (127 -> 1)
+    const markPos = [];
+    const markNrm = [];
+    const markUv = [];
+    const markIdx = [];
     const addMark = (w, l, x, z, y = 0.034) => {
-      const geo = new THREE.PlaneGeometry(w, l);
-      geo.rotateX(-Math.PI / 2);
-      const m = new THREE.Mesh(geo, paintMat);
-      m.position.set(x, y, z);
-      m.receiveShadow = true;
-      this.scene.add(m);
+      const hw = w * 0.5;
+      const hl = l * 0.5;
+      const base = markPos.length / 3;
+      const x0 = x - hw;
+      const x1 = x + hw;
+      const z0 = z - hl;
+      const z1 = z + hl;
+      markPos.push(x0, y, z0, x0, y, z1, x1, y, z0, x1, y, z1);
+      markNrm.push(0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0);
+      markUv.push(x0 / 15, z0 / 23, x0 / 15, z1 / 23, x1 / 15, z0 / 23, x1 / 15, z1 / 23);
+      markIdx.push(base, base + 1, base + 2, base + 2, base + 1, base + 3);
     };
 
     // Side edge lines
@@ -1344,6 +1548,15 @@ export class LandingWorld {
       }
     }
 
+    const marksGeo = new THREE.BufferGeometry();
+    marksGeo.setAttribute('position', new THREE.Float32BufferAttribute(markPos, 3));
+    marksGeo.setAttribute('normal', new THREE.Float32BufferAttribute(markNrm, 3));
+    marksGeo.setAttribute('uv', new THREE.Float32BufferAttribute(markUv, 2));
+    marksGeo.setIndex(markIdx);
+    const marksMesh = new THREE.Mesh(marksGeo, paintMat);
+    marksMesh.receiveShadow = true;
+    this.scene.add(marksMesh);
+
     // Multi-layered dark tire rubber skid marks in touchdown zones
     const tireTex = createTireMarkTexture();
     const tireMat = new THREE.MeshBasicMaterial({
@@ -1363,6 +1576,95 @@ export class LandingWorld {
     tire18.rotation.y = Math.PI;
     tire18.position.set(0, 0.036, -2520);
     this.scene.add(tire18);
+  }
+
+  _addStaticHalo(x, y, z, color, scale) {
+    this._staticHalos.push({ x, y, z, color, scale });
+  }
+
+  _finalizeStaticHalos() {
+    const count = this._staticHalos.length;
+    if (count === 0) return;
+
+    const positions = new Float32Array(count * 3);
+    const colors = new Float32Array(count * 3);
+    const sizes = new Float32Array(count);
+    const c = new THREE.Color();
+
+    for (let i = 0; i < count; i++) {
+      const h = this._staticHalos[i];
+      positions[i * 3] = h.x;
+      positions[i * 3 + 1] = h.y;
+      positions[i * 3 + 2] = h.z;
+      c.setHex(h.color);
+      colors[i * 3] = c.r;
+      colors[i * 3 + 1] = c.g;
+      colors[i * 3 + 2] = c.b;
+      sizes[i] = h.scale;
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+
+    const cfg = ENV_CONFIG[this.envId] || ENV_CONFIG.golden;
+    const mat = new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: this.glowTex },
+        uHaloMult: { value: cfg.haloMult },
+        uProjScale: { value: 700.0 },
+        uPixelRatio: { value: 1.0 },
+        uFogColor: { value: new THREE.Color(cfg.fogColor) },
+        uFogDensity: { value: cfg.fogDensity },
+        uMaxDist: { value: cfg.rain ? 5200.0 : 12000.0 }
+      },
+      vertexShader: `
+        attribute float aSize;
+        varying vec3 vColor;
+        varying float vFog;
+        uniform float uHaloMult;
+        uniform float uProjScale;
+        uniform float uPixelRatio;
+        uniform float uFogDensity;
+        uniform float uMaxDist;
+        void main() {
+          vColor = color;
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          float dist = -mv.z;
+          if (dist < 0.5 || dist > uMaxDist) {
+            gl_PointSize = 0.0;
+            vFog = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+          vFog = exp(-uFogDensity * uFogDensity * dist * dist);
+          gl_PointSize = clamp(aSize * uHaloMult * (uProjScale / dist), 0.0, 110.0 * uPixelRatio);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        varying vec3 vColor;
+        varying float vFog;
+        void main() {
+          vec4 tex = texture2D(uMap, gl_PointCoord);
+          float a = tex.a * vFog;
+          if (a < 0.01) discard;
+          gl_FragColor = vec4(vColor * tex.rgb * a, a);
+        }
+      `,
+      vertexColors: true,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false;
+    this.haloPointsMat = mat;
+    this.scene.add(pts);
+    this._staticHalos = [];
   }
 
   _addGlowSprite(x, y, z, color, scale) {
@@ -1409,25 +1711,32 @@ export class LandingWorld {
         whiteInst.setMatrixAt(idx, dummy.matrix);
         idx++;
 
-        // Soft glowing light halo
-        this._addGlowSprite(lx, 0.5, z, isCautionZone ? 0xffc857 : 0xfff3c9, 3.2);
+        // Batched soft glowing light halo
+        this._addStaticHalo(lx, 0.5, z, isCautionZone ? 0xffc857 : 0xfff3c9, 3.2);
       }
     }
     this.scene.add(postInst);
     this.scene.add(whiteInst);
 
-    // Threshold green lights (RWY 36) and red end lights (RWY 18)
-    for (let x = -22; x <= 22; x += 4.4) {
-      const g = new THREE.Mesh(bulbGeo, greenMat);
-      g.position.set(x, 0.34, RUNWAY.startZ + 0.6);
-      this.scene.add(g);
-      this._addGlowSprite(x, 0.38, RUNWAY.startZ + 0.6, 0x34d399, 4.2);
+    // Threshold green lights (RWY 36) and red end lights (RWY 18) instanced into 2 draw calls
+    const endPositions = [];
+    for (let x = -22; x <= 22; x += 4.4) endPositions.push(x);
+    const greenInst = new THREE.InstancedMesh(bulbGeo, greenMat, endPositions.length);
+    const redInst = new THREE.InstancedMesh(bulbGeo, redMat, endPositions.length);
 
-      const r = new THREE.Mesh(bulbGeo, redMat);
-      r.position.set(x, 0.34, RUNWAY.endZ - 0.6);
-      this.scene.add(r);
-      this._addGlowSprite(x, 0.38, RUNWAY.endZ - 0.6, 0xff4444, 4.2);
-    }
+    endPositions.forEach((x, i) => {
+      dummy.position.set(x, 0.34, RUNWAY.startZ + 0.6);
+      dummy.updateMatrix();
+      greenInst.setMatrixAt(i, dummy.matrix);
+      this._addStaticHalo(x, 0.38, RUNWAY.startZ + 0.6, 0x34d399, 4.2);
+
+      dummy.position.set(x, 0.34, RUNWAY.endZ - 0.6);
+      dummy.updateMatrix();
+      redInst.setMatrixAt(i, dummy.matrix);
+      this._addStaticHalo(x, 0.38, RUNWAY.endZ - 0.6, 0xff4444, 4.2);
+    });
+    this.scene.add(greenInst);
+    this.scene.add(redInst);
   }
 
   /**
@@ -1437,22 +1746,25 @@ export class LandingWorld {
   _buildApproachLights() {
     const stanchionMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.78 });
     const barGeo = new THREE.BoxGeometry(4.4, 0.14, 0.18);
+    const barZs = [];
+    for (let z = 30; z <= 720; z += 30) barZs.push(z);
+    const barInst = new THREE.InstancedMesh(barGeo, stanchionMat, barZs.length);
+    const dummy = new THREE.Object3D();
 
-    // White centerline 5-light bars every 30m from z = +30 to +720
-    for (let z = 30; z <= 720; z += 30) {
-      const bar = new THREE.Mesh(barGeo, stanchionMat);
-      bar.position.set(0, 0.65, z);
-      this.scene.add(bar);
+    barZs.forEach((z, i) => {
+      dummy.position.set(0, 0.65, z);
+      dummy.updateMatrix();
+      barInst.setMatrixAt(i, dummy.matrix);
 
       for (const lx of [-1.8, 0, 1.8]) {
-        this._addGlowSprite(lx, 0.78, z, 0xfff7e0, 4.0);
+        this._addStaticHalo(lx, 0.78, z, 0xfff7e0, 4.0);
       }
 
       // Red side-row terminating bars close to threshold (z = 30..270)
       if (z <= 270) {
         for (const side of [-1, 1]) {
-          this._addGlowSprite(side * 12.2, 0.72, z, 0xff3b3b, 3.8);
-          this._addGlowSprite(side * 14.0, 0.72, z, 0xff3b3b, 3.8);
+          this._addStaticHalo(side * 12.2, 0.72, z, 0xff3b3b, 3.8);
+          this._addStaticHalo(side * 14.0, 0.72, z, 0xff3b3b, 3.8);
         }
       }
 
@@ -1462,12 +1774,13 @@ export class LandingWorld {
         sp.material.opacity = 0;
         this.rabbitSprites.push({ sprite: sp, z });
       }
-    }
+    });
+    this.scene.add(barInst);
 
     // Wide 300m decision crossbar (z = +300)
     for (let x = -18; x <= 18; x += 3.0) {
       if (Math.abs(x) < 3) continue;
-      this._addGlowSprite(x, 0.78, 300, 0xfff7e0, 4.2);
+      this._addStaticHalo(x, 0.78, 300, 0xfff7e0, 4.2);
     }
 
     // Sort rabbit strobes outer (720) -> inner (60)
@@ -1497,10 +1810,47 @@ export class LandingWorld {
     }
   }
 
-  update(dt, aircraftPos, cameraPos = aircraftPos) {
+  update(dt, aircraftPos, cameraPos = aircraftPos, camera = null) {
     this.skyTime += dt;
     if (this.skyUniforms) {
       this.skyUniforms.uTime.value = this.skyTime;
+    }
+
+    // Pin camera-centered sky dome
+    if (this.skyMesh && cameraPos) {
+      this.skyMesh.position.copy(cameraPos);
+    }
+
+    // Build view frustum once per frame for strict visibility & LOD culling
+    let hasFrustum = false;
+    if (camera) {
+      this._projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+      this._frustum.setFromProjectionMatrix(this._projScreen);
+      hasFrustum = true;
+    }
+
+    const camX = cameraPos ? cameraPos.x : aircraftPos.x;
+    const camZ = cameraPos ? cameraPos.z : aircraftPos.z;
+    const isRain = this.envId === 'rain';
+    const maxTerrainDist = (isRain ? 5600 : 14000) + 1450;
+    const maxCloudDist = isRain ? 5400 : 13500;
+
+    let visibleChunks = 0;
+    let highLodChunks = 0;
+    for (let i = 0; i < this.terrainChunks.length; i++) {
+      const ch = this.terrainChunks[i];
+      const d = Math.hypot(ch.cx - camX, ch.cz - camZ);
+      const vis = d <= maxTerrainDist && (!hasFrustum || this._frustum.intersectsBox(ch.worldBox));
+      ch.mesh.visible = vis;
+      if (vis) {
+        visibleChunks++;
+        if (d < 4200) {
+          if (ch.mesh.geometry !== ch.highGeo) ch.mesh.geometry = ch.highGeo;
+          highLodChunks++;
+        } else if (ch.mesh.geometry !== ch.lowGeo) {
+          ch.mesh.geometry = ch.lowGeo;
+        }
+      }
     }
 
     // Animate wind-slanted rain streaks wrapping around the active camera
@@ -1540,11 +1890,14 @@ export class LandingWorld {
     this.sun.target.position.set(aircraftPos.x, 0, aircraftPos.z);
     this.sun.target.updateMatrixWorld();
 
-    // Gentle cloud drift
-    for (const c of this.cloudGroups) {
-      c.group.position.x += c.speed * dt;
-      if (c.group.position.x > 6200) c.group.position.x = -6200;
+    // GPU-driven cloud drift (1 draw call for all ~190 puffs, zero per-frame JS loop)
+    if (this.cloudMat) {
+      this.cloudMat.uniforms.uTime.value = this.skyTime;
     }
+
+    this.cullStats.visibleChunks = visibleChunks;
+    this.cullStats.highLodChunks = highLodChunks;
+    this.cullStats.visibleClouds = this.cloudCount;
 
     // Sequenced ALSF-2 "rabbit" strobe marching toward RWY 36 threshold every 0.5s
     if (this.rabbitSprites.length > 0) {
@@ -1553,7 +1906,10 @@ export class LandingWorld {
       for (let i = 0; i < this.rabbitSprites.length; i++) {
         const d = headIdx - i;
         const glow = d >= 0 && d < 1.35 ? Math.max(0, 1 - d / 1.35) : 0;
-        this.rabbitSprites[i].sprite.material.opacity = glow * glow;
+        const op = glow * glow;
+        const sp = this.rabbitSprites[i].sprite;
+        sp.visible = op > 0.01;
+        if (sp.visible) sp.material.opacity = op;
       }
     }
   }

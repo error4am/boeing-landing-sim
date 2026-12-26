@@ -14,6 +14,8 @@ export class LandingHUD {
     this.onSwapRoles = onSwapRoles;
     this.onOpenMenu = onOpenMenu;
     this.toastTimer = 0;
+    this._cache = {};
+    this.perfVisible = true;
 
     this.root = document.createElement('div');
     this.root.className = 'hud-root';
@@ -70,6 +72,11 @@ export class LandingHUD {
     this.raEl = document.createElement('div');
     this.raEl.className = 'radio-alt';
     parent.appendChild(this.raEl);
+
+    this.perfEl = document.createElement('div');
+    this.perfEl.className = 'perf-pill';
+    this.perfEl.textContent = '-- FPS';
+    parent.appendChild(this.perfEl);
 
     this.scoreBackdrop = document.createElement('div');
     this.scoreBackdrop.className = 'scorecard-backdrop';
@@ -244,59 +251,98 @@ export class LandingHUD {
 
   hideOverlays() {
     this.toastTimer = 0;
+    this._cache = {};
+    this.perfVisible = true;
     this.toastEl.classList.remove('visible');
     this.scoreBackdrop.classList.remove('visible');
     this.raEl.classList.remove('visible');
   }
 
+  _setHtml(key, el, val) {
+    if (this._cache[key] === val) return;
+    this._cache[key] = val;
+    el.innerHTML = val;
+  }
+
+  _setText(key, el, val) {
+    if (this._cache[key] === val) return;
+    this._cache[key] = val;
+    el.textContent = val;
+  }
+
+  _setClass(key, el, val) {
+    if (this._cache[key] === val) return;
+    this._cache[key] = val;
+    el.className = val;
+  }
+
+  _setAttr(key, el, attr, val) {
+    if (this._cache[key] === val) return;
+    this._cache[key] = val;
+    el.setAttribute(attr, val);
+  }
+
+  togglePerf() {
+    this.perfVisible = !this.perfVisible;
+    this.perfEl.classList.toggle('hidden', !this.perfVisible);
+    return this.perfVisible;
+  }
+
+  updatePerf({ fps, calls, tris, visibleChunks, totalChunks, dpr }) {
+    if (!this.perfVisible) return;
+    const trisK = tris >= 1000 ? `${(tris / 1000).toFixed(1)}k` : `${tris}`;
+    const text = `${Math.round(fps)} FPS · ${calls} calls · ${trisK} tris · ${visibleChunks}/${totalChunks} chunks · ${dpr.toFixed(2)}x`;
+    this._setText('perf', this.perfEl, text);
+  }
+
   update(hud, papiStatus, dt, { isSpotter = false, mpConnected = false } = {}) {
-    this.els.ias.innerHTML = `${hud.iasKts}<small>KT</small>`;
-    this.els.alt.innerHTML = `${hud.altAglFt}<small>FT</small>`;
-    this.els.vs.innerHTML = `${hud.vsFpm}<small>FPM</small>`;
-    this.els.vs.className = `pill-value ${hud.vsFpm < -1000 ? 'bad' : hud.vsFpm < -780 ? 'warn' : ''}`;
-    this.els.hdg.innerHTML = `${String(hud.hdgDeg).padStart(3, '0')}<small>°</small>`;
-    this.els.thr.innerHTML = hud.reverseActive ? `REV` : `${hud.thrPct}<small>%</small>`;
-    this.els.thr.className = `pill-value ${hud.reverseActive ? 'warn' : ''}`;
+    this._setHtml('ias', this.els.ias, `${hud.iasKts}<small>KT</small>`);
+    this._setHtml('alt', this.els.alt, `${hud.altAglFt}<small>FT</small>`);
+    this._setHtml('vs', this.els.vs, `${hud.vsFpm}<small>FPM</small>`);
+    this._setClass('vsCls', this.els.vs, `pill-value ${hud.vsFpm < -1000 ? 'bad' : hud.vsFpm < -780 ? 'warn' : ''}`);
+    this._setHtml('hdg', this.els.hdg, `${String(hud.hdgDeg).padStart(3, '0')}<small>°</small>`);
+    this._setHtml('thr', this.els.thr, hud.reverseActive ? `REV` : `${hud.thrPct}<small>%</small>`);
+    this._setClass('thrCls', this.els.thr, `pill-value ${hud.reverseActive ? 'warn' : ''}`);
 
-    this.els.flaps.textContent = `${hud.flapsDeg}°`;
-    this.els.gear.textContent = hud.gearDown ? (hud.gearExtension > 0.95 ? 'DN' : 'TRANS') : 'UP';
-    this.els.gear.className = `pill-value ${hud.gearDown && hud.gearExtension > 0.95 ? 'ok' : hud.gearWarning ? 'bad' : 'warn'}`;
+    this._setText('flaps', this.els.flaps, `${hud.flapsDeg}°`);
+    this._setText('gear', this.els.gear, hud.gearDown ? (hud.gearExtension > 0.95 ? 'DN' : 'TRANS') : 'UP');
+    this._setClass('gearCls', this.els.gear, `pill-value ${hud.gearDown && hud.gearExtension > 0.95 ? 'ok' : hud.gearWarning ? 'bad' : 'warn'}`);
 
-    this.els.splr.textContent = hud.spoilersDeployed ? 'OUT' : hud.spoilersArmed ? 'ARM' : 'OFF';
-    this.els.splr.className = `pill-value ${hud.spoilersDeployed ? 'warn' : ''}`;
+    this._setText('splr', this.els.splr, hud.spoilersDeployed ? 'OUT' : hud.spoilersArmed ? 'ARM' : 'OFF');
+    this._setClass('splrCls', this.els.splr, `pill-value ${hud.spoilersDeployed ? 'warn' : ''}`);
 
-    this.els.brk.textContent = hud.brakesOn ? 'ON' : 'OFF';
-    this.els.brk.className = `pill-value ${hud.brakesOn ? 'bad' : ''}`;
+    this._setText('brk', this.els.brk, hud.brakesOn ? 'ON' : 'OFF');
+    this._setClass('brkCls', this.els.brk, `pill-value ${hud.brakesOn ? 'bad' : ''}`);
 
     for (let i = 0; i < 4; i++) {
-      this.papiDots[i].className = `papi-dot ${papiStatus[i] ? 'white' : 'red'}`;
+      this._setClass(`papi${i}`, this.papiDots[i], `papi-dot ${papiStatus[i] ? 'white' : 'red'}`);
     }
 
     if (!isSpotter && !hud.onGround && hud.altAglFt <= 200 && hud.altAglFt >= 2) {
       const displayFt = hud.altAglFt > 50 ? Math.round(hud.altAglFt / 10) * 10 : hud.altAglFt;
-      this.raEl.textContent = `${displayFt} FT`;
-      this.raEl.className = `radio-alt visible ${hud.altAglFt <= 30 ? 'flare' : ''}`;
+      this._setText('raTxt', this.raEl, `${displayFt} FT`);
+      this._setClass('raCls', this.raEl, `radio-alt visible ${hud.altAglFt <= 30 ? 'flare' : ''}`);
     } else {
-      this.raEl.className = 'radio-alt';
+      this._setClass('raCls', this.raEl, 'radio-alt');
     }
 
     if (hud.stallWarning) {
-      this.warningEl.textContent = 'STALL';
-      this.warningEl.className = 'warning-banner visible danger';
+      this._setText('warnTxt', this.warningEl, 'STALL');
+      this._setClass('warnCls', this.warningEl, 'warning-banner visible danger');
     } else if (hud.gearWarning) {
-      this.warningEl.textContent = 'GEAR UP';
-      this.warningEl.className = 'warning-banner visible danger';
+      this._setText('warnTxt', this.warningEl, 'GEAR UP');
+      this._setClass('warnCls', this.warningEl, 'warning-banner visible danger');
     } else if (hud.sinkRateWarning) {
-      this.warningEl.textContent = 'SINK RATE';
-      this.warningEl.className = 'warning-banner visible caution';
+      this._setText('warnTxt', this.warningEl, 'SINK RATE');
+      this._setClass('warnCls', this.warningEl, 'warning-banner visible caution');
     } else if (hud.goAroundActive) {
-      this.warningEl.textContent = 'GO AROUND · TOGA';
-      this.warningEl.className = 'warning-banner visible info';
+      this._setText('warnTxt', this.warningEl, 'GO AROUND · TOGA');
+      this._setClass('warnCls', this.warningEl, 'warning-banner visible info');
     } else if (hud.reverseActive) {
-      this.warningEl.textContent = 'REVERSE THRUST';
-      this.warningEl.className = 'warning-banner visible info';
+      this._setText('warnTxt', this.warningEl, 'REVERSE THRUST');
+      this._setClass('warnCls', this.warningEl, 'warning-banner visible info');
     } else {
-      this.warningEl.className = 'warning-banner';
+      this._setClass('warnCls', this.warningEl, 'warning-banner');
     }
 
     if (this.toastTimer > 0) {
@@ -308,23 +354,30 @@ export class LandingHUD {
 
     if ((hud.rolloutComplete || hud.crashed) && hud.touchdownRecord) {
       const r = hud.touchdownRecord;
-      this.sEls.title.textContent = hud.crashed ? 'Landing Failed' : 'Landing Complete';
-      this.sEls.score.textContent = `${r.score ?? 0}/100`;
-      this.sEls.badge.textContent = r.grade;
-      this.sEls.badge.className = `grade-badge grade-${r.gradeKey}`;
-      this.sEls.sub.textContent = r.subtitle;
-      this.sEls.sink.textContent = `-${r.sinkFpm} FPM`;
-      this.sEls.spd.textContent = `${r.speedKts} KT`;
-      this.sEls.off.textContent =
+      this._setText('sTitle', this.sEls.title, hud.crashed ? 'Landing Failed' : 'Landing Complete');
+      this._setText('sScore', this.sEls.score, `${r.score ?? 0}/100`);
+      this._setText('sBadge', this.sEls.badge, r.grade);
+      this._setClass('sBadgeCls', this.sEls.badge, `grade-badge grade-${r.gradeKey}`);
+      this._setText('sSub', this.sEls.sub, r.subtitle);
+      this._setText('sSink', this.sEls.sink, `-${r.sinkFpm} FPM`);
+      this._setText('sSpd', this.sEls.spd, `${r.speedKts} KT`);
+      this._setText(
+        'sOff',
+        this.sEls.off,
         r.centerlineOffsetM === 0
           ? '0.0 m'
-          : `${Math.abs(r.centerlineOffsetM).toFixed(1)} m ${r.centerlineOffsetM < 0 ? 'L' : 'R'}`;
+          : `${Math.abs(r.centerlineOffsetM).toFixed(1)} m ${r.centerlineOffsetM < 0 ? 'L' : 'R'}`
+      );
       const aimStr = r.aimErrorM >= 0 ? `+${r.aimErrorM}m` : `${r.aimErrorM}m`;
-      this.sEls.tdz.textContent = `${r.tdzLabel || 'IN ZONE'} (${aimStr})`;
-      this.sEls.att.textContent = `${r.pitchDeg >= 0 ? '+' : ''}${r.pitchDeg}° / ${r.bankDeg}°`;
-      this.sEls.roll.textContent = hud.crashed
-        ? `${r.bounceCount || 0} · —`
-        : `${r.bounceCount || 0} · ${r.rolloutDistM.toLocaleString()} m`;
+      this._setText('sTdz', this.sEls.tdz, `${r.tdzLabel || 'IN ZONE'} (${aimStr})`);
+      this._setText('sAtt', this.sEls.att, `${r.pitchDeg >= 0 ? '+' : ''}${r.pitchDeg}° / ${r.bankDeg}°`);
+      this._setText(
+        'sRoll',
+        this.sEls.roll,
+        hud.crashed
+          ? `${r.bounceCount || 0} · —`
+          : `${r.bounceCount || 0} · ${r.rolloutDistM.toLocaleString()} m`
+      );
 
       const mapX = (distM) => 10 + (Math.max(0, Math.min(3000, distM)) / 3000) * 360;
       const mapY = (offsetM) => 34 + (Math.max(-22, Math.min(22, offsetM)) / 22.5) * 22;
@@ -334,15 +387,15 @@ export class LandingHUD {
       const stopX = mapX(stopDist);
       const stopY = mapY(r.stopX ?? r.centerlineOffsetM ?? 0);
 
-      this.sEls.tdDot.setAttribute('cx', tdX.toFixed(1));
-      this.sEls.tdDot.setAttribute('cy', tdY.toFixed(1));
-      this.sEls.tdDot.setAttribute('fill', r.grade === 'CRASH' ? '#f87171' : r.onRunway ? '#4ade80' : '#fbbf24');
-      this.sEls.stopDot.setAttribute('cx', stopX.toFixed(1));
-      this.sEls.stopDot.setAttribute('cy', stopY.toFixed(1));
-      this.sEls.rollLine.setAttribute('x1', tdX.toFixed(1));
-      this.sEls.rollLine.setAttribute('y1', tdY.toFixed(1));
-      this.sEls.rollLine.setAttribute('x2', stopX.toFixed(1));
-      this.sEls.rollLine.setAttribute('y2', stopY.toFixed(1));
+      this._setAttr('tdCx', this.sEls.tdDot, 'cx', tdX.toFixed(1));
+      this._setAttr('tdCy', this.sEls.tdDot, 'cy', tdY.toFixed(1));
+      this._setAttr('tdFill', this.sEls.tdDot, 'fill', r.grade === 'CRASH' ? '#f87171' : r.onRunway ? '#4ade80' : '#fbbf24');
+      this._setAttr('stCx', this.sEls.stopDot, 'cx', stopX.toFixed(1));
+      this._setAttr('stCy', this.sEls.stopDot, 'cy', stopY.toFixed(1));
+      this._setAttr('rlX1', this.sEls.rollLine, 'x1', tdX.toFixed(1));
+      this._setAttr('rlY1', this.sEls.rollLine, 'y1', tdY.toFixed(1));
+      this._setAttr('rlX2', this.sEls.rollLine, 'x2', stopX.toFixed(1));
+      this._setAttr('rlY2', this.sEls.rollLine, 'y2', stopY.toFixed(1));
 
       this.sEls.retry.hidden = isSpotter;
       this.sEls.swap.hidden = !mpConnected;

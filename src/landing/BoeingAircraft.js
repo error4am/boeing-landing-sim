@@ -572,6 +572,7 @@ export class BoeingAircraft {
     this.lightTimer = 0;
     this.fanAngle = 0;
     this.wheelAngle = 0;
+    this._tmpVec = new THREE.Vector3();
 
     this._buildFuselage();
     this._buildWingsAndEngines();
@@ -641,6 +642,7 @@ export class BoeingAircraft {
       m.position.copy(pos);
       m.lookAt(pos.clone().add(pos.clone().sub(center).normalize()));
       m.rotateX(p.pitchBias * 0.22);
+      m.userData.noShadow = true;
       this.root.add(m);
     }
 
@@ -675,6 +677,7 @@ export class BoeingAircraft {
       const blade = new THREE.Mesh(new THREE.BoxGeometry(0.05, ant.h, 0.28), this.materials.white);
       blade.position.set(0, ant.y, ant.z);
       blade.rotation.x = ant.y > 0 ? 0.3 : -0.3;
+      blade.userData.noShadow = true;
       this.root.add(blade);
     }
 
@@ -862,6 +865,7 @@ export class BoeingAircraft {
         );
         well.position.set(sx, 0.21 + (2 - s) * 0.025, sz + 0.36);
         well.rotation.y = side * -0.22;
+        well.userData.noShadow = true;
         flexGroup.add(well);
 
         const sPivot = new THREE.Group();
@@ -939,9 +943,10 @@ export class BoeingAircraft {
     });
     const inner = new THREE.Mesh(innerGeo, innerMat);
     inner.position.z = -1.28;
+    inner.userData.noShadow = true;
     eng.add(inner);
 
-    // 22-blade titanium CFM56 fan + spiral painted spinner
+    // 22-blade titanium CFM56 fan (instanced: 44 draw calls -> 2) + spiral painted spinner
     const fanGroup = new THREE.Group();
     fanGroup.position.z = -1.46;
     const spinner = new THREE.Mesh(
@@ -949,17 +954,21 @@ export class BoeingAircraft {
       new THREE.MeshStandardMaterial({ map: createSpinnerTexture(), roughness: 0.4, metalness: 0.3 })
     );
     spinner.position.z = -0.22;
+    spinner.userData.noShadow = true;
     fanGroup.add(spinner);
 
     const bladeGeo = new THREE.BoxGeometry(0.14, 0.94, 0.035);
+    const bladeInst = new THREE.InstancedMesh(bladeGeo, this.materials.darkMetal, 22);
+    const dummy = new THREE.Object3D();
     for (let b = 0; b < 22; b++) {
-      const blade = new THREE.Mesh(bladeGeo, this.materials.darkMetal);
       const angle = (b / 22) * Math.PI * 2;
-      blade.position.set(Math.sin(angle) * 0.48, Math.cos(angle) * 0.48, 0);
-      blade.rotation.z = -angle;
-      blade.rotation.y = 0.44;
-      fanGroup.add(blade);
+      dummy.position.set(Math.sin(angle) * 0.48, Math.cos(angle) * 0.48, 0);
+      dummy.rotation.set(0, 0.44, -angle);
+      dummy.updateMatrix();
+      bladeInst.setMatrixAt(b, dummy.matrix);
     }
+    bladeInst.userData.noShadow = true;
+    fanGroup.add(bladeInst);
     eng.add(fanGroup);
     this.fanRotors.push(fanGroup);
 
@@ -984,6 +993,7 @@ export class BoeingAircraft {
       this.materials.darkMetal
     );
     exhCone.position.z = 2.48;
+    exhCone.userData.noShadow = true;
     eng.add(exhCone);
 
     flexGroup.add(eng);
@@ -1055,7 +1065,9 @@ export class BoeingAircraft {
       const wheel = new THREE.Group();
       wheel.position.x = s * spacing;
       wheel.add(new THREE.Mesh(tireGeo, this.materials.tire));
-      wheel.add(new THREE.Mesh(hubGeo, this.materials.chrome));
+      const hub = new THREE.Mesh(hubGeo, this.materials.chrome);
+      hub.userData.noShadow = true;
+      wheel.add(hub);
       pair.add(wheel);
       this.tireMeshes.push(wheel);
     }
@@ -1077,6 +1089,7 @@ export class BoeingAircraft {
     const nScissor = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.42, 0.24), this.materials.darkMetal);
     nScissor.position.set(0, -1.18, 0.18);
     nScissor.rotation.x = 0.5;
+    nScissor.userData.noShadow = true;
     this.noseGearPivot.add(nScissor);
 
     this.noseLowerGroup = new THREE.Group();
@@ -1122,6 +1135,7 @@ export class BoeingAircraft {
       const scissor = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.55, 0.3), this.materials.darkMetal);
       scissor.position.set(0, -1.28, -0.22);
       scissor.rotation.x = -0.5;
+      scissor.userData.noShadow = true;
       pivot.add(scissor);
 
       const lowerGroup = new THREE.Group();
@@ -1244,13 +1258,13 @@ export class BoeingAircraft {
     // Subtle ground spray/dust kickup under reverse thrust OR wet runway tire water spray
     if (state.onGround && state.groundSpeedMps > 16) {
       if (state.reverseRatio > 0.45 && Math.random() < 0.38) {
-        const dustPos = new THREE.Vector3(0, -2.5, -2.0).applyQuaternion(state.quaternion).add(state.position);
+        const dustPos = this._tmpVec.set(0, -2.5, -2.0).applyQuaternion(state.quaternion).add(state.position);
         dustPos.y = Math.max(0.2, dustPos.y);
         this.spawnTireSmoke(dustPos, 1);
       }
       if (this.envMode === 'rain' && Math.random() < 0.65) {
         for (const side of [-3.1, 3.1]) {
-          const sprayPos = new THREE.Vector3(side, -3.1, 2.6).applyQuaternion(state.quaternion).add(state.position);
+          const sprayPos = this._tmpVec.set(side, -3.1, 2.6).applyQuaternion(state.quaternion).add(state.position);
           sprayPos.y = Math.max(0.25, sprayPos.y);
           this.spawnTireSmoke(sprayPos, 1);
         }
